@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn_Bookie_Shortlist
 // @namespace    https://github.com/ShavedW00kie/
-// @version      1.0.7
+// @version      1.0.8
 // @description  Two-outcome Bookie profit plans, match-list indicators, local performance journal and optional external odds.
 // @author       ShavedW00kie (Torn: ThaWookie [2954173] )
 // @license      BSD-3-Clause
@@ -11,10 +11,12 @@
 // @grant        GM_info
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
 // @grant        GM.getValue
 // @grant        GM.setValue
+// @grant        GM.deleteValue
 // @grant        GM.setClipboard
 // @grant        GM.xmlHttpRequest
 // @grant        unsafeWindow
@@ -23,13 +25,17 @@
 
 (function (nativeInfo) {
 'use strict';
-if (location.hostname !== 'www.torn.com' || location.pathname !== '/page.php' || new URLSearchParams(location.search).get('sid') !== 'bookie') return;
-const VERSION = '1.0.7';
+if (window.top !== window.self || location.hostname !== 'www.torn.com' || location.pathname !== '/page.php' || new URLSearchParams(location.search).get('sid') !== 'bookie') return;
+const VERSION = '1.0.8';
 const GM_info = {...(nativeInfo || {}), script: {...(nativeInfo?.script || {}), name: 'Torn_Bookie_Shortlist', version: VERSION}};
 const MyDebug = initializeModularDebugger(GM_info.script.name);
 /*
 Install: replace the previous script in Tampermonkey or TornPDA, save, reload
 https://www.torn.com/page.php?sid=bookie. The draggable ticket opens settings.
+
+v1.0.8: native TornPDA settings and journal, batched writes, session-only
+mobile keys, active-page capture, cached market analysis, on-demand details
+and cancelable external checks. No authenticated Torn API calls.
 
 v1.0.7: body-driven startup does not wait for DOMContentLoaded. The interface
 mounts before storage reads, and diagnostics remain reachable on failures.
@@ -75,11 +81,11 @@ last 5 minutes, catalog 24 hours. Strict sport/name/time/outcome matching reject
 ambiguous, stale or incompatible quotes. League/settlement equivalence remains
 unverified. External quotes do not alter stakes or positive-return indicators.
 
-No Torn API key or Torn API calls are required. External keys go only to
-api.the-odds-api.com and persist only in userscript storage, if requested.
-Preferences and the journal may use a localStorage fallback; keys never use
-that fallback. GM storage is controlled by the userscript manager. TornPDA
-compatibility storage may itself use browser storage; it is not a secret vault.
+No Torn API key or Torn API calls are required. The optional external key
+goes only to api.the-odds-api.com. On TornPDA it stays in session memory.
+Supported desktop managers may remember it if requested. Settings and
+journal use TornPDA native storage first, then manager or browser storage
+when native support is absent. Unread records are protected from overwrite.
 No betting history is transmitted. Embedded Donation UI v1.4 and debugger
 v1.0.4, with their licenses, are retained below. Live TornPDA validation remains
 necessary; automated fixture tests do not reproduce every native layout.
@@ -92,32 +98,150 @@ const defaults = {min:1.3,max:2.5,dog:4,sex:'both',region:'all',country:'',sport
 let cfg = {...defaults}, key = '', root, uiStyle, body, home, settings, resultBox, statusBox, coverageBox, coverageDetails;
 let keyStatusBox, providerBox, providerSettingsBox, sportBox, eventBox, filterStatusBox, externalSettings, rememberBox;
 let externalButton, stopButton, testButton, gearButton, support;
-let planStatusBox, inlineStatusBox, domMarkets=[], expiryTimer=0;
+let planStatusBox, inlineStatusBox, domMarkets=[], expiryTimer=0, expiryAt=0, rankedGroup;
+let rosterChanged=true, externalRevision=0;
 const inlineViews=new Map(), listingViews=new Map(), cardStates=new Map(), dirtyCards=new Set(), selfRemoved=new WeakSet(), ownClassState=new WeakMap(), planCache=new WeakMap();
-let discoverCards=true, journal=[], journalWrite=Promise.resolve(), journalBox, journalStatusBox, journalGroup, journalSignature='', journalPage=0;
+let discoverCards=true, journal=[], journalBox, journalStatusBox, journalGroup, journalSignature='', journalPage=0;
 const MAX_RECORDS=200, MAX_MARKETS=600, metrics={discoveries:0,cardReads:0,renders:0};
 let busy=false, stopped=false, frame=0, catalog=[], quota={}, providerStatus='External: not checked.', keyStatus='No key saved.', lastRender='';
 let externalScanCursor=0, externalScanGroup='';
-let externalLoaded=false, scanComplete=false, prefsWrite=Promise.resolve(), lastCaptureSummary='', lastExternalRequestAt=0;
+let externalLoaded=false, scanComplete=false, lastCaptureSummary='', lastExternalRequestAt=0;
 const fields={}, events=new Map(), external=new Map(), metadata=new Map(), cache=new Map(), cardSignatures=new WeakMap(), seenIDs=new Set();
 let visibleCards=0, expandedCards=0, captureDiagnostics={};
 const norm=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
 const txt=n=>(n?.textContent||'').replace(/\s+/g,' ').trim();
 const stamp=v=>{const n=Number(v);return Number.isFinite(n)&&n>1e9?(n<1e11?n*1000:n):typeof v==='string'&&/(Z|[+-]\d\d:\d\d)$/.test(v)?Date.parse(v):NaN;};
 const log=(event,extra={},level='INFO')=>MyDebug.log({event,...extra},level);
-async function get(k,d,secret=false){
- const readers=[];if(typeof GM_getValue==='function')readers.push(()=>GM_getValue(PREFIX+k,d));
- if(typeof GM!=='undefined'&&typeof GM.getValue==='function')readers.push(()=>GM.getValue(PREFIX+k,d));
- if(!secret)readers.push(()=>JSON.parse(localStorage.getItem(PREFIX+k)||'null')??d);
- let failed=false;for(let i=0;i<readers.length;i++)try{const value=await boundedRead(readers[i]());readState.set(k,failed&&!secret&&i===readers.length-1?'failed':'ok');return value??d;}catch(_){failed=true;log('Storage read failed',{item:k},'WARN');}readState.set(k,readers.length?'failed':'ok');return d;
+// PDA_storage is a per-script native store for preferences and history.
+// Never pass a credential through this adapter or through page storage.
+const nativeStore=typeof PDA_storage!=='undefined'&&PDA_storage&&typeof PDA_storage.setMany==='function'&&
+ (typeof PDA_storage.getMany==='function'||typeof PDA_storage.loadAll==='function')?PDA_storage:null;
+const managerName=String(nativeInfo?.scriptHandler||(typeof GM!=='undefined'&&GM?.info?.scriptHandler)||'');
+const onPDA=!!nativeStore||typeof PDA_httpGet==='function'||/pda/i.test(managerName)||!!window.flutter_inappwebview;
+const gmRead=typeof GM_getValue==='function'?GM_getValue:typeof GM!=='undefined'&&typeof GM?.getValue==='function'?GM.getValue.bind(GM):null;
+const gmWrite=typeof GM_setValue==='function'?GM_setValue:typeof GM!=='undefined'&&typeof GM?.setValue==='function'?GM.setValue.bind(GM):null;
+const canRemember=!onPDA&&!!gmRead&&!!gmWrite&&/^(?:Tampermonkey|Violentmonkey|Greasemonkey|FireMonkey)\b/i.test(managerName);
+const dataKeys=['settings','journal'],migrateKeys=new Set(),backends=new Map(),pendingWrites=new Map();
+let writeActive=false,writeQueued=false,storageBox,storageAlert,keyState='unread';
+function storageWarning(reason){
+ if(!storageAlert)return;
+ storageAlert.hidden=false;
+ text(storageAlert,reason==='QuotaExceeded'?'TornPDA storage is full. Changes are in memory only. Increase the script storage limit, then save again.':
+ 'Storage unavailable. Affected changes are in memory only. Export any new journal entries before reloading.');
 }
-async function put(k,v,secret=false){
- const writers=[];if(typeof GM_setValue==='function')writers.push(()=>GM_setValue(PREFIX+k,v));
- if(typeof GM!=='undefined'&&typeof GM.setValue==='function')writers.push(()=>GM.setValue(PREFIX+k,v));
- if(!secret)writers.push(()=>localStorage.setItem(PREFIX+k,JSON.stringify(v)));
- for(const write of writers)try{await write();return true;}catch(_){log('Storage write failed',{item:k},'WARN');}return false;
+function validSaved(k,value){
+ if(typeof value==='string')value=JSON.parse(value);
+ if(k==='journal'? !Array.isArray(value):!value||typeof value!=='object'||Array.isArray(value))throw new Error('Unexpected saved format');
+ return value;
 }
-function savePrefs(){if(!ready||readState.get('settings')==='failed')return Promise.resolve(false);const snapshot=JSON.parse(JSON.stringify(cfg));prefsWrite=prefsWrite.then(()=>put('settings',snapshot));return prefsWrite;}
+async function readLegacy(k){
+ const name=PREFIX+k;
+ if(gmRead){
+  const value=await boundedRead(gmRead(name,null));
+  if(value!=null)return value;
+ }
+ let raw;
+ try{raw=localStorage.getItem(name);}catch(error){
+  if(nativeStore||gmRead&&gmWrite)return null;
+  throw error;
+ }
+ return raw==null?null:JSON.parse(raw.startsWith('GMV2_')?raw.slice(5):raw);
+}
+async function loadPreferences(){
+ const data={settings:{},journal:[]};
+ let batch=null;
+ if(nativeStore){
+  try{
+   batch=await boundedRead(typeof nativeStore.getMany==='function'?nativeStore.getMany(dataKeys.map(k=>PREFIX+k)):nativeStore.loadAll());
+   if(!batch||typeof batch!=='object'||Array.isArray(batch))throw new Error('Invalid storage response');
+  }catch(_){
+   // The store may contain newer history. Never overwrite it with defaults.
+   for(const k of dataKeys)readState.set(k,'failed');
+   log('Native storage read unavailable',{},'WARN');return data;
+  }
+ }
+ await Promise.all(dataKeys.map(async k=>{
+  const source=nativeStore?'TornPDA native':gmRead&&gmWrite?'Userscript manager':'Browser';
+  backends.set(k,source);
+  try{
+   const fromNative=batch?.[PREFIX+k];
+   const value=fromNative??await readLegacy(k);
+   if(value!=null){
+    data[k]=validSaved(k,value);
+    if(nativeStore&&fromNative==null)migrateKeys.add(k);
+   }
+   readState.set(k,'ok');
+  }catch(_){readState.set(k,'failed');log('Storage read unavailable',{item:k,source},'WARN');}
+ }));
+ return data;
+}
+async function loadSavedKey(){
+ if(!canRemember)return '';
+ try{
+  const value=await boundedRead(gmRead(PREFIX+'key','')),saved=typeof value==='string'?value.trim():'';
+  readState.set('key','ok');keyState=saved?'saved':'empty';return saved;
+ }
+ catch(_){readState.set('key','failed');return '';}
+}
+async function storeKey(value){
+ if(value&&!canRemember)return false;
+ try{
+  if(canRemember){
+   if(value&&keyState==='saved'||!value&&keyState==='empty')return true;
+   await boundedRead(gmWrite(PREFIX+'key',value));keyState=value?'saved':'empty';
+  }
+  else if(!value&&onPDA){
+   // Only when Forget is tapped, clear any key left by a pre-native version.
+   if(typeof GM_deleteValue==='function')await boundedRead(GM_deleteValue(PREFIX+'key'));
+   else if(typeof GM!=='undefined'&&typeof GM?.deleteValue==='function')await boundedRead(GM.deleteValue(PREFIX+'key'));
+   localStorage.removeItem(PREFIX+'key');
+  }
+  return true;
+ }catch(_){log('Key storage unavailable',{},'WARN');return false;}
+}
+function enqueueSave(k){
+ if(!ready||readState.get(k)==='failed')return Promise.resolve(false);
+ // A burst of edits shares one snapshot and one result per key. Older writes
+ // finish before the next batch can reach the same storage backend.
+ const queued=pendingWrites.get(k);if(queued)return queued.promise;
+ let resolve;const promise=new Promise(done=>{resolve=done;});
+ pendingWrites.set(k,{promise,resolve});
+ if(!writeActive&&!writeQueued){writeQueued=true;Promise.resolve().then(flushWrites);}
+ return promise;
+}
+async function flushWrites(){
+ writeQueued=false;if(writeActive||!pendingWrites.size)return;
+ writeActive=true;
+ const entries=[...pendingWrites];pendingWrites.clear();
+ const finish=(k,task,ok,reason)=>{
+  if(!ok){storageWarning(reason);log('Storage write failed',{item:k,source:backends.get(k),reason},'WARN');}
+  task.resolve(ok);
+ };
+ try{
+  const batch={};
+  for(const [k] of entries)batch[PREFIX+k]=JSON.parse(JSON.stringify(k==='settings'?cfg:journal));
+  if(nativeStore){
+   await boundedRead(nativeStore.setMany(batch));
+   for(const [k,t] of entries)finish(k,t,true);
+  }else{
+   await Promise.all(entries.map(async([k,t])=>{
+    const name=PREFIX+k;
+    try{
+     if(backends.get(k)==='Userscript manager')await boundedRead(gmWrite(name,batch[name]));
+     else localStorage.setItem(name,JSON.stringify(batch[name]));
+     finish(k,t,true);
+    }catch(error){finish(k,t,false,error?.code==='QuotaExceeded'?'QuotaExceeded':'Unavailable');}
+   }));
+  }
+ }catch(error){
+  const reason=error?.code==='QuotaExceeded'?'QuotaExceeded':'Unavailable';
+  for(const [k,t]of entries)finish(k,t,false,reason);
+ }finally{
+  writeActive=false;if(pendingWrites.size)void flushWrites();
+ }
+}
+function savePrefs(){return enqueueSave('settings');}
+function saveJournal(){return enqueueSave('journal');}
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
 function button(label,fn){const b=el('button',label);b.type='button';b.addEventListener('click',fn);return b;}
 function text(n,s){if(n&&n.textContent!==s)n.textContent=s;}
@@ -133,9 +257,17 @@ function validMarket(e){
  return e.outcomes.every(o=>o.name&&Number.isFinite(o.odds)&&o.odds>1&&o.odds<=1e6&&!o.suspended);
 }
 function gender(e){const s=norm(e.competition+' '+e.name);if(/\b(women|womens|female|ladies|wnba|wta)\b/.test(s))return 'women';if(/\b(men|mens|male|atp)\b/.test(s))return 'men';return 'unknown';}
+const eligibility=new WeakMap(),quoteKeys=new WeakMap(),assessments=new WeakMap();
 function qualifying(e,now=Date.now()){
+ if(!e||!Number.isFinite(e.at)||!Number.isFinite(e.start)||e.start<=now||e.start>now+DAY||now-e.at>TTL||e.at>now+30000)return null;
+ const cached=eligibility.get(e);
+ if(cached?.settings===cfg)return cached.value;
+ const value=filterQuote(e);
+ eligibility.set(e,{settings:cfg,value});return value;
+}
+function filterQuote(e){
  if(cfg.marketScope!=='all'&&e?.market!=='2-Way Full event')return null;
- if(!validMarket(e)||!Number.isFinite(e.at)||e.start<=now||e.start>now+DAY||now-e.at>TTL||e.at>now+30000)return null;
+ if(!validMarket(e))return null;
  if(cfg.sports.length&&!cfg.sports.includes(e.sport))return null;
  if(cfg.events.length&&!cfg.events.includes(e.id))return null;
  if(cfg.sex!=='both'&&gender(e)!==cfg.sex)return null;
@@ -147,9 +279,10 @@ function qualifying(e,now=Date.now()){
 }
 function worstNet(p){return p.drawNet===null?p.minimumNet:Math.min(p.minimumNet,p.drawNet);}
 function getPlan(q){
- if(!q)return null;const sig=JSON.stringify([quoteSignature(q.e),cfg.budget,cfg.splitMode,cfg.favoriteShare]);
- const old=planCache.get(q.e);if(old?.signature===sig)return old.plan;
- const plan=stakePlan(q);planCache.set(q.e,{signature:sig,plan});return plan;
+ if(!q)return null;
+ const prior=planCache.get(q.e);
+ if(prior&&prior.budget===cfg.budget&&prior.mode===cfg.splitMode&&prior.share===cfg.favoriteShare)return prior;
+ const plan=stakePlan(q);if(plan)planCache.set(q.e,plan);return plan;
 }
 function rankings(now=Date.now()){
  const best=new Map();for(const e of events.values()){
@@ -205,6 +338,7 @@ function money(value,compact=false,signed=false){
 }
 function percent(r){return (Math.abs(r)<0.0001&&r!==0?(r>0?'+<0.01':'−<0.01'):(r>0?'+':'')+(r*100).toFixed(2))+'%';}
 function planMethod(p){
+ if(p.protection==='unavailable'&&p.minimumNet===0)return 'Break-even comparison. Neither win has a loss, but one or both return only your stake.';
  if(p.mode!=='protect')return p.mode==='balanced'?'Balanced team-win returns.':'Legacy custom split: '+p.share+'% on the odds favorite.';
  if(p.protection==='target10')return 'Automatic favorite focus: maximize favorite payout while keeping at least 10% net on either team win.';
  if(p.protection==='breakeven')return '10% on both wins is unavailable. Automatic break-even cover: maximize favorite payout while covering the total stake on an opponent win.';
@@ -212,39 +346,30 @@ function planMethod(p){
  return 'No protected split at these odds. These stakes are a balanced loss comparison, not a profitable suggestion.';
 }
 function planCondition(p){
+ if(p.minimumNet===0)return 'At least one team result only breaks even.';
  if(p.mode==='protect'&&p.protection==='unavailable')return 'No protected split: changing the split or lowering filters cannot make both team-win results nonnegative at these prices.';
  if(p.minimumNet>0)return p.drawNet===null?'Positive net if either team wins. A tie/push refunds both stakes (zero net).':'Positive net if either team wins; a draw loses both stakes.';
- if(p.minimumNet===0)return 'At least one team result only breaks even.';
  return p.mode==='balanced'?'These odds cannot produce profit on both team wins.':'This split loses money on at least one team win.';
 }
 function assessment(q,p=getPlan(q)){
  if(!p)return {tier:'unknown',label:'Open to analyze'};
+ if(!assessments.has(p))assessments.set(p,describePlan(p));
+ return assessments.get(p);
+}
+function describePlan(p){
+ if(!p)return {tier:'unknown',label:'Open to analyze'};
  if(p.drawNet!==null)return {tier:'draw',label:'Draw risk',detail:'Three-way market: a draw loses '+money(p.budget)+'. Not an all-outcome profit.'};
  const roi=p.minimumNet/p.budget,tier=roi>=0.05?'yellow':roi>=0.02?'green':roi>0?'orange':roi===0?'even':'loss';
  if(p.mode==='protect'&&p.protection==='breakeven')return {tier:'cover',roi,label:'Cover · F '+percent(p.favoriteNet/p.budget),detail:`Favorite net ${money(p.favoriteNet,false,true)}; opponent net ${money(p.underdogNet,false,true)}. 10% on both wins is unavailable. Lowest net ${money(p.minimumNet,false,true)}; both stakes refunded gives zero. Verify accepted odds.`};
- return {tier,roi,label:(p.protection==='unavailable'?'Skip ':'')+percent(roi),detail:`Lowest team-win net ${money(p.minimumNet,false,true)} (${percent(roi)}) on ${money(p.budget)} total. ${planCondition(p)} Verify both accepted odds.`};
+ return {tier,roi,label:(p.protection==='unavailable'&&p.minimumNet<0?'Skip ':'')+percent(roi),detail:`Lowest team-win net ${money(p.minimumNet,false,true)} (${percent(roi)}) on ${money(p.budget)} total. ${planCondition(p)} Verify both accepted odds.`};
 }
-function quoteSignature(e){return JSON.stringify([e.id,e.sport,e.start,e.market,e.participants.map(norm).sort(),e.outcomes.map(o=>[norm(o.name),o.odds,!!o.suspended]).sort((a,b)=>a[0].localeCompare(b[0]))]);}
+function quoteSignature(e){const prior=quoteKeys.get(e);if(prior)return prior;const sig=JSON.stringify([e.id,e.sport,e.start,e.market,e.participants.map(norm).sort(),e.outcomes.map(o=>[norm(o.name),o.odds,!!o.suspended]).sort((a,b)=>a[0].localeCompare(b[0]))]);quoteKeys.set(e,sig);return sig;}
 function dropInline(view){
  for(const n of view.nodes){selfRemoved.add(n);n.remove();}
  for(const n of view.targets){n.classList.remove('twsl-inline-target');ownClassState.set(n,n.className);}
 }
-function renderInline(now,ranked){
- const keep=new Set();let shown=0;
- for(const item of domMarkets){
-  const {e:dom,header,rows,card}=item,k=dom.id+'|'+dom.market,e=events.get(k),q=e&&qualifying(e,now);
-  if(!cfg.inline||!header.isConnected||!card.isConnected||card.classList.contains('disabled')||card.getAttribute('aria-disabled')==='true'||!q||!validMarket(dom)||quoteSignature(dom)!==quoteSignature(e))continue;
-  if(cfg.inlineScope==='top5'&&!ranked.some(x=>x.e.id===e.id&&x.e.market===e.market))continue;
-  const plan=getPlan(q);if(!plan)continue;
-  const names=rows.map(r=>norm(r.name));if(rows.length!==e.outcomes.length||new Set(names).size!==names.length||e.outcomes.some(o=>!names.includes(norm(o.name))))continue;
-  const match=externalMatch(e),sig=JSON.stringify([quoteSignature(e),e.at,q.p,plan,match,unmatchedLabel()]);
-  const prior=inlineViews.get(header);keep.add(header);shown++;
-  if(prior?.signature===sig&&prior.nodes.every(n=>n.isConnected)&&prior.targets.every((n,i)=>n===rows[i].target&&n.classList.contains('twsl-inline-target'))&&prior.nodes[0].parentElement===header&&prior.nodes.slice(1).every((n,i)=>n.parentElement===rows[i].target))continue;
-  const open=prior?.nodes[0].open||false;if(prior)dropInline(prior);
-  const details=el('details',undefined,'twsl-inline-plan');details.dataset.twslOwned='';details.open=open;
-  const a=assessment(q,plan);const label=el('summary',`${plan.drawNet===null?(plan.protection==='unavailable'?'No protected split':'Plan'):'Draw not covered'} · ${a.label} · details`);details.append(label);
-  details.addEventListener('click',event=>{event.stopPropagation();if(event.target.closest('summary')){event.preventDefault();details.open=true;openPlanDialog(header);}});
-
+function buildPlanContent({event:e,plan,q}){
+ const match=externalMatch(e);
   const content=el('div');
   content.append(el('p',`New wagers only. Existing bets are not included. Total: ${money(plan.budget)}.`));
   content.append(el('p',planMethod(plan)));
@@ -259,17 +384,38 @@ function renderInline(now,ranked){
   content.append(el('p',`${(q.p*100).toFixed(1)}% Torn implied favorite estimate, not a measured win rate. Observed ${new Date(e.at).toLocaleTimeString()}.`));
   if(match){for(const row of match.rows)content.append(el('p',`${row.book}: ${row.outcomes.map(o=>o.name+' x'+o.price.toFixed(2)).join(' / ')}`,'twsl-inline-external'));content.append(el('p','External league and settlement equivalence are unverified. These quotes do not change the stake split.'));}
   else content.append(el('p',unmatchedLabel(),'twsl-inline-external'));
-  const paper=button(journal.some(r=>r.id===journalID(e))?'Paper plan saved':'Save paper plan',async()=>{const message=await recordPaper(q,plan);text(paper,message);});paper.className='twsl-paper-save';content.append(paper);
-  header.append(details);
+  const paper=button(journal.some(r=>r.id===journalID(e))?'Paper plan saved':'Save paper plan',async()=>{
+   const current=events.get(journalID(e));
+   text(paper,current&&current===e?await recordPaper(q,plan):'Plan changed. Recheck the market.');
+  });
+  paper.className='twsl-paper-save';content.append(paper);return content;
+}
+function renderInline(now,ranked){
+ const keep=new Set();let shown=0;
+ for(const item of domMarkets){
+  const {e:dom,header,rows,card}=item,k=dom.id+'|'+dom.market,e=events.get(k),q=e&&qualifying(e,now);
+  if(!cfg.inline||!header.isConnected||!card.isConnected||card.classList.contains('disabled')||card.getAttribute('aria-disabled')==='true'||!q||!item.valid||quoteSignature(dom)!==quoteSignature(e))continue;
+  if(cfg.inlineScope==='top5'&&!ranked.some(x=>x.e.id===e.id&&x.e.market===e.market))continue;
+  const plan=getPlan(q);if(!plan)continue;
+  const names=rows.map(r=>norm(r.name));if(rows.length!==e.outcomes.length||new Set(names).size!==names.length||e.outcomes.some(o=>!names.includes(norm(o.name))))continue;
+  const sig=quoteSignature(e)+'|'+e.at+'|'+plan.budget+'|'+plan.mode+'|'+plan.share;
+  const prior=inlineViews.get(header);keep.add(header);shown++;
+  if(prior?.signature===sig&&prior.event===e&&prior.nodes.every(n=>n.isConnected)&&prior.targets.every((n,i)=>n===rows[i].target&&n.classList.contains('twsl-inline-target'))&&prior.nodes[0].parentElement===header&&prior.nodes.slice(1).every((n,i)=>n.parentElement===rows[i].target))continue;
+  const open=prior?.nodes[0].open||false;if(prior)dropInline(prior);
+  const details=el('details',undefined,'twsl-inline-plan');details.dataset.twslOwned='';details.open=open;
+  const a=assessment(q,plan);const label=el('summary',`${plan.drawNet===null?(plan.protection==='unavailable'&&plan.minimumNet<0?'No protected split':'Plan'):'Draw not covered'} · ${a.label} · details`);details.append(label);
+  details.addEventListener('click',event=>{event.stopPropagation();if(event.target.closest('summary')){event.preventDefault();details.open=true;openPlanDialog(header);}});
+
+  liveAnnotations.add(details);header.append(details);
   const nodes=[details],targets=[];
   for(const row of rows){
    const wrap=el('span',undefined,'twsl-inline-values');wrap.dataset.twslOwned='';
    const isDraw=norm(row.name)==='draw',isFavorite=norm(row.name)===norm(q.favorite.name),stake=isDraw?plan.drawStake:isFavorite?plan.favoriteStake:plan.underdogStake,net=isDraw?plan.drawNet:isFavorite?plan.favoriteNet:plan.underdogNet;
    if(!isDraw||plan.drawCovered){const bet=el('span',`Bet ${money(stake,true)}`,'twsl-stake');bet.title=`New stake: ${money(stake)}. Open Plan for exact amounts.`;bet.setAttribute('aria-label',`${row.name}: new stake ${money(stake)}`);wrap.append(bet);}
    const profit=el('span',`${net<0?'Loss':'Net'} ${money(net,true,true)}`,net>0?'twsl-profit':net<0?'twsl-loss':'twsl-even');profit.title=`Estimated net ${money(net,false,true)} after all stakes`;profit.setAttribute('aria-label',`${row.name}: estimated net ${money(net,false,true)} after all stakes`);wrap.append(profit);
-   row.target.classList.add('twsl-inline-target');ownClassState.set(row.target,row.target.className);row.target.append(wrap);nodes.push(wrap);targets.push(row.target);
+   row.target.classList.add('twsl-inline-target');ownClassState.set(row.target,row.target.className);liveAnnotations.add(wrap);row.target.append(wrap);nodes.push(wrap);targets.push(row.target);
   }
-  inlineViews.set(header,{signature:sig,nodes,targets,event:e,plan,content});
+  inlineViews.set(header,{signature:sig,nodes,targets,event:e,plan,q});
  }
  for(const [header,view]of inlineViews)if(!keep.has(header)){dropInline(view);inlineViews.delete(header);}
  let summary=cfg.inline?`${shown} expanded market${shown===1?'':'s'} annotated · ${money(cfg.budget,true)} new total per match`:'Inline plans are off.';
@@ -304,16 +450,17 @@ function refreshPlanDialog(){
  if(!planHeader||!planOverlay||planOverlay.hidden)return;
  const view=inlineViews.get(planHeader);
  if(!view||!planHeader.isConnected){closePlanDialog();return;}
- if(view.signature===planDialogSignature&&planOverlay.isConnected)return;
- ensurePlanDialog();planFocus=view.nodes[0].querySelector('summary');planDialogSignature=view.signature;text(planTitle,view.event.name);const hadContentFocus=planContent.contains(document.activeElement);planContent.replaceChildren();
- for(const child of view.content.children){const copy=child.cloneNode(true);
-  if(copy.matches('button.twsl-paper-save'))copy.addEventListener('click',async()=>{const current=events.get(journalID(view.event)),q=current&&qualifying(current);text(copy,q?await recordPaper(q,view.plan):'Plan expired; reopen match');});
-  planContent.append(copy);
- }
+ const signature=view.signature+'|'+externalRevision+'|'+unmatchedLabel()+'|'+journal.some(r=>r.id===journalID(view.event));
+ if(signature===planDialogSignature&&planOverlay.isConnected)return;
+ ensurePlanDialog();planFocus=view.nodes[0].querySelector('summary');planDialogSignature=signature;text(planTitle,view.event.name);
+ const hadContentFocus=planContent.contains(document.activeElement);
+ planContent.replaceChildren(...buildPlanContent(view).childNodes);
  if(hadContentFocus)planClose.focus();
 }
 function openPlanDialog(header){
- const view=inlineViews.get(header);if(!view)return;ensurePlanDialog();planFocus=view.nodes[0].querySelector('summary');planHeader=header;planDialogSignature='';planOverlay.hidden=false;refreshPlanDialog();planClose.focus();
+ const view=inlineViews.get(header);if(!view)return;
+ if(!qualifying(view.event)||events.get(journalID(view.event))!==view.event){render();return;}
+ ensurePlanDialog();planFocus=view.nodes[0].querySelector('summary');planHeader=header;planDialogSignature='';planOverlay.hidden=false;refreshPlanDialog();planClose.focus();
 }
 
 const journalID=e=>e.id+'|'+e.market;
@@ -331,7 +478,6 @@ function loadJournal(value){
   unique.set(r.id,{id:r.id,name:legs.map(l=>l.name).join(' v '),start:r.start,at:r.at,budget:r.budget,legs,result,actual,version:String(r.version||'unknown').slice(0,20),mode:['custom','protect'].includes(r.mode)?r.mode:'balanced'});
  }return [...unique.values()];
 }
-function saveJournal(){if(!ready||readState.get('journal')==='failed')return Promise.resolve(false);const snapshot=JSON.parse(JSON.stringify(journal));journalWrite=journalWrite.then(()=>put('journal',snapshot));return journalWrite;}
 function addPaper(q,p){
  const id=journalID(q.e);if(journal.some(r=>r.id===id))return false;
  if(journal.length>=MAX_RECORDS){const i=journal.findIndex(r=>r.result!=='pending');if(i<0)return false;journal.splice(i,1);}
@@ -346,9 +492,9 @@ async function recordPaper(q,p){
  const ok=await saveJournal();journalSignature='';renderJournal();log('Paper plan saved',{id:q.e.id,version:VERSION});return ok?'Paper plan saved':'Paper saved for this session';
 }
 function capturePaperPlans(now){
- if(!cfg.trackPaper)return;let added=0;
+ if(!cfg.trackPaper)return;let added=0;const recorded=new Set(journal.map(r=>r.id));
  for(const e of events.values()){
-  if(e.market!=='2-Way Full event'||journal.some(r=>r.id===journalID(e)))continue;
+  if(e.market!=='2-Way Full event'||recorded.has(journalID(e)))continue;
   const q=qualifying(e,now),p=getPlan(q);if(p&&p.minimumNet>0&&addPaper(q,p))added++;
  }
  if(added){void saveJournal().then(ok=>{if(!ok)text(journalStatusBox,'History could not be saved; current records are session-only.');});journalSignature='';log('Paper snapshots recorded',{count:added,records:journal.length});}
@@ -380,7 +526,7 @@ function exportJournal(){
 function renderJournal(){
  if(!journalBox||!journalGroup.open)return;
  journalPage=Math.max(0,Math.min(journalPage,Math.ceil(journal.length/20)-1));
- const sig=JSON.stringify([journal,journalPage,journal.map(r=>r.start<=Date.now())]);if(sig===journalSignature)return;journalSignature=sig;
+ const now=Date.now();const sig=journalPage+'|'+journal.length+'|'+journal.reduce((n,r)=>n+(r.start<=now),0);if(sig===journalSignature)return;journalSignature=sig;
  const s=journalStats();journalBox.replaceChildren();
  journalBox.append(el('p',s.settled?`Paper: ${s.settled} settled · ${money(s.net,false,true)} · ROI ${percent(s.roi)}.`:'Paper: no settled results yet.'));
  journalBox.append(el('p',s.actual?`Actual (entered by you): ${s.actual} records · ${money(s.actualNet,false,true)} · ROI ${percent(s.actualROI)}.`:'Actual: no earnings recorded.'),el('p',`${s.pending} paper plans pending. ${journal.length} retained records; totals are not lifetime performance.`));
@@ -396,15 +542,18 @@ function renderJournal(){
   const stake=el('input'),payout=el('input');for(const [n,t,v]of [[stake,'Actual total staked',r.actual?.stake],[payout,'Actual total returned',r.actual?.payout]]){n.type='text';n.inputMode='decimal';n.value=v??'';const l=el('label',t);l.append(n);reported.append(l);}
   reported.append(button('Save actual totals',()=>void recordActual(r.id,parseAmount(stake.value),parseAmount(payout.value))));
   if(r.actual)reported.append(el('p',`Reported actual net: ${money(r.actual.payout-r.actual.stake,false,true)}`));
-  d.append(button('Remove record',async()=>{journal=journal.filter(x=>x.id!==r.id);cfg.trackPaper=false;fields.trackPaper.checked=false;const ok=await saveJournal();await savePrefs();journalSignature='';renderJournal();text(journalStatusBox,ok?'Record removed. Auto-recording paused to prevent re-adding it.':'Record removed for this session; saving failed.');}));
+  d.append(button('Remove record',async()=>{journal=journal.filter(x=>x.id!==r.id);cfg.trackPaper=false;fields.trackPaper.checked=false;const [ok]=await Promise.all([saveJournal(),savePrefs()]);journalSignature='';renderJournal();text(journalStatusBox,ok?'Record removed. Auto-recording paused to prevent re-adding it.':'Record removed for this session; saving failed.');}));
  }
 }
 
 function marketSignature(e){return JSON.stringify([e.id,e.sport,e.start,e.country,e.competition,e.participants,e.market,e.outcomes]);}
+function forgetMarket(k){const deleted=events.delete(k);if(deleted)rosterChanged=true;return deleted;}
 function remember(e){
  const k=e.id+'|'+e.market,previous=events.get(k);
- if(!previous&&events.size>=MAX_MARKETS){const oldest=events.keys().next().value;events.delete(oldest);}
- if(!validMarket(e)){if(events.delete(k))log('Market invalidated',{id:e.id,market:e.market},'WARN');return;}
+ 
+ if(!validMarket(e)){if(forgetMarket(k))log('Market invalidated',{id:e.id,market:e.market},'WARN');return;}
+ if(!previous&&events.size>=MAX_MARKETS)forgetMarket(events.keys().next().value);
+ if(!previous||previous.name!==e.name||previous.sport!==e.sport)rosterChanged=true;
  events.set(k,e);seenIDs.add(e.id);
  if(!previous||marketSignature(previous)!==marketSignature(e))log(previous?'Market updated':'Market captured',{id:e.id,sport:e.sport,outcomes:e.outcomes.length});
 }
@@ -425,10 +574,22 @@ function dateFromDOM(card){
   if(n.closest('[data-twsl-owned]'))continue;const t=parseTCT(clean(n));if(Number.isFinite(t))return t;
  }return NaN;
 }
-function clean(n){if(!n)return '';const c=n.cloneNode(true);c.querySelectorAll('.label,.tbma-inline,[data-twsl-owned]').forEach(x=>x.remove());return txt(c);}
+const SKIP_TEXT='.label,.tbma-inline,[data-twsl-owned]';
+function clean(n){
+ if(!n)return '';
+ if(!n.firstElementChild||!n.querySelector(SKIP_TEXT))return txt(n);
+ let value='';
+ function visit(parent){
+  for(let c=parent.firstChild;c;c=c.nextSibling){
+   if(c.nodeType===3)value+=c.data;
+   else if(c.nodeType===1&&!c.matches(SKIP_TEXT))visit(c);
+  }
+ }
+ visit(n);return value.replace(/\s+/g,' ').trim();
+}
 function marketLabel(header){
  // Bold spans can be the start time and date. Require an explicit winner label.
- const nodes=[header,...header.childNodes,...header.querySelectorAll('p,span,strong,b')];
+ const nodes=[...new Set([header,...header.childNodes,...header.querySelectorAll('p,span,strong,b')])];
  const candidates=nodes.filter(n=>n.nodeType===3||!n.closest('[data-twsl-owned]')).map(n=>n.nodeType===3?txt(n):clean(n));
  const found=MARKET_NAMES.filter(label=>candidates.some(s=>{
   if(norm(s)===norm(label))return true;
@@ -436,31 +597,56 @@ function marketLabel(header){
   return !!head&&norm(head[1])===norm(label);
  }));return found.length===1?found[0]:'';
 }
+let activeCards=null;
 function cardRoute(card,heading){
  const link=heading.closest('a[href]'),links=link&&card.contains(link)?[link]:[...card.querySelectorAll('a[href]')].filter(a=>!a.closest('[data-twsl-owned]'));
  const found=new Map();for(const a of links){try{const u=new URL(a.href,location.href),r=u.origin===location.origin&&u.pathname==='/page.php'?route(u.hash):null;if(r)found.set(r.sport+'|'+r.id,r);}catch(_){}}
  if(found.size===1)return [...found.values()][0];if(found.size>1)return null;
  // A page hash is usable only when it identifies the sole active match card.
- const active=[...document.querySelectorAll('li.c-pointer.active')];
- return card.classList.contains('active')&&active.length===1&&active[0]===card?route(location.hash):null;
+ if(!card.classList.contains('active'))return null;
+ activeCards??=document.querySelectorAll('li.c-pointer.active');
+ return activeCards.length===1&&activeCards[0]===card?route(location.hash):null;
+}
+// Some page redraws clone DOM including our decorations. Only keep nodes
+// created by this instance, since copied buttons have no event handlers.
+const liveAnnotations=new WeakSet();
+function removeCopiedAnnotations(card){
+ for(const n of card.querySelectorAll('[data-twsl-owned].twsl-list-signal,[data-twsl-owned].twsl-inline-plan,[data-twsl-owned].twsl-inline-values')){
+  if(liveAnnotations.has(n))continue;
+  const target=n.parentElement;
+  selfRemoved.add(n);n.remove();
+  if(target?.classList.contains('twsl-inline-target')&&!target.querySelector('.twsl-inline-values')){
+   target.classList.remove('twsl-inline-target');ownClassState.set(target,target.className);
+  }
+ }
 }
 function parseCard(card,p){
  metrics.cardReads++;
+ if(!cardStates.has(card)||card.classList.contains('active')||listingViews.get(p)?.node!==p.firstElementChild)removeCopiedAnnotations(card);
  const diagnostic={headingNodes:1,marketHeaders:0,unsupportedHeaders:0,missingIdentity:0,missingStart:0,incompleteMarkets:0,ambiguousMarkets:0},markets=[],items=[];
  for(const ul of card.querySelectorAll('ul.bets-wrap')){
   if(ul.closest(CARD_SELECTOR)!==card&&card.matches(CARD_SELECTOR))continue;
   let m=null;
   for(const li of ul.children){if(!li.classList.contains('bets'))continue;const h=li.querySelector('.market-name-cell');
    if(h){diagnostic.marketHeaders++;const label=marketLabel(h);if(!label)diagnostic.unsupportedHeaders++;m={market:label,outcomes:[],header:h,rows:[],rowCount:0};markets.push(m);continue;}
-   if(!m)continue;const c=li.querySelector('.cells-wrap'),dest=c?.querySelector('.result'),o=c?.querySelector('.odds.decimal'),input=c?.querySelector('input.amount');m.rowCount++;
+   if(!m?.market)continue;const c=li.querySelector('.cells-wrap'),dest=c?.querySelector('.result'),o=c?.querySelector('.odds.decimal'),input=c?.querySelector('input.amount');m.rowCount++;
    if(!dest||!o)continue;const name=clean(dest);
-   m.outcomes.push({name,odds:Number(clean(o).replace(/^x\s*/i,'')),suspended:!input||!!input.disabled||/suspended/i.test(input.value||'')});m.rows.push({name,target:dest});
+   m.outcomes.push({name,odds:Number(clean(o).replace(/^x\s*/i,'')),suspended:!input||!!input.disabled||input.getAttribute('aria-disabled')==='true'||/suspended/i.test(input.value||'')||/suspended/i.test(input.placeholder||'')});m.rows.push({name,target:dest});
   }
  }
  const supported=markets.filter(m=>MARKET_NAMES.includes(m.market)),r=cardRoute(card,p);
  const state={card,heading:p,r,items,diagnostic,expanded:supported.length>0};
  if(!r){diagnostic.missingIdentity++;return state;}seenIDs.add(r.id);
- const meta=metadata.get(r.id)||{},start=dateFromDOM(card),headingText=clean(p),dash=headingText.indexOf(' - ');
+ // A Popular listing may also occur in a native sport tab.
+ const meta=metadata.get(r.id)||{};
+ if(r.sport==='popular'&&meta.sport)r.sport=meta.sport;
+ const disabled=card.classList.contains('disabled')||card.getAttribute('aria-disabled')==='true';
+ if(disabled||!markets.length){
+  cardSignatures.delete(card);
+  if(disabled)for(const name of MARKET_NAMES)forgetMarket(r.id+'|'+name);
+  return state;
+ }
+ const start=dateFromDOM(card),headingText=clean(p),dash=headingText.indexOf(' - ');
  const base={...r,competition:dash<0?'':headingText.slice(dash+3),start:Number.isFinite(start)?start:meta.start,country:meta.country||'',at:Date.now()};
  const data=[],ambiguous=new Set(supported.filter(m=>supported.filter(other=>other.market===m.market).length>1).map(m=>m.market));
  for(const m of supported){
@@ -470,37 +656,83 @@ function parseCard(card,p){
   if(!Number.isFinite(e.start))diagnostic.missingStart++;
   if(m.rowCount!==(m.market.startsWith('3')?3:2)||!validMarket({...e,start:Number.isFinite(e.start)?e.start:0}))diagnostic.incompleteMarkets++;
   if(m.rowCount!==m.outcomes.length)e.outcomes=[];
-  data.push(e);items.push({e,header:m.header,rows:m.rows,card});
+  data.push(e);items.push({e,header:m.header,rows:m.rows,card,valid:validMarket(e)});
  }
- const disabled=card.classList.contains('disabled')||card.getAttribute('aria-disabled')==='true';
  const signature=JSON.stringify([r.id,r.sport,base.start,base.country,base.competition,disabled,[...ambiguous],data.map(m=>[m.market,m.participants,m.outcomes])]);
  if(cardSignatures.get(card)===signature)return state;cardSignatures.set(card,signature);
- if(disabled){for(const [k,v]of events)if(v.id===r.id)events.delete(k);return state;}
  // A closed card retains its quote. A visible changed/unsupported market does
  // not leave the old market approved after React reuses the same card.
- if(markets.length)for(const [k,v]of events)if(v.id===r.id&&!supported.some(m=>m.market===v.market))events.delete(k);
- for(const name of ambiguous)events.delete(r.id+'|'+name);
+ for(const name of MARKET_NAMES)if(!supported.some(m=>m.market===name))forgetMarket(r.id+'|'+name);
+ for(const name of ambiguous)forgetMarket(r.id+'|'+name);
  for(const e of data)remember(e);
  return state;
 }
+const changedMetadata=new Set();
+let seenCount=0;
+const diagnosticTotals={headingNodes:0,marketHeaders:0,unsupportedHeaders:0,missingIdentity:0,missingStart:0,incompleteMarkets:0,ambiguousMarkets:0};
+function countCard(state,sign){
+ if(state.expanded)expandedCards+=sign;
+ for(const k in diagnosticTotals)diagnosticTotals[k]+=sign*state.diagnostic[k];
+}
 function scanDOM(force=true){
- let cards;
- if(force||discoverCards){
+ if(!isActivePage())return;
+ activeCards=null;
+ const discover=force||discoverCards;
+ let cards=null;
+ if(discover){
   metrics.discoveries++;cards=new Map();
   for(const p of document.querySelectorAll(HEADING_SELECTOR)){
    if(p.closest('[data-twsl-owned],#tw-shortlist'))continue;
    const card=p.closest(CARD_SELECTOR)||p.closest('li');if(card&&!cards.has(card))cards.set(card,p);
   }
- }else cards=new Map([...cardStates].filter(([card])=>card.isConnected).map(([card,state])=>[card,state.heading]));
- discoverCards=false;for(const card of cardStates.keys())if(!cards.has(card))cardStates.delete(card);
- for(const [card,p]of cards){const prior=cardStates.get(card);if(force||dirtyCards.has(card)||!prior||prior.heading!==p)cardStates.set(card,parseCard(card,p));}
- dirtyCards.clear();visibleCards=cardStates.size;expandedCards=0;domMarkets=[];
- const diagnostic={headingNodes:0,marketHeaders:0,unsupportedHeaders:0,missingIdentity:0,missingStart:0,incompleteMarkets:0,ambiguousMarkets:0};
- for(const state of cardStates.values()){domMarkets.push(...state.items);if(state.expanded)expandedCards++;for(const k of Object.keys(diagnostic))diagnostic[k]+=state.diagnostic[k];}
- captureDiagnostics=diagnostic;
+  for(const [card,prior]of cardStates)if(!cards.has(card)){
+   countCard(prior,-1);cardStates.delete(card);cardSignatures.delete(card);
+  }
+  observeMarketLists(cards);
+ }
+ if(changedMetadata.size){
+  for(const [card,state]of cardStates)if(state.r&&changedMetadata.has(state.r.id))dirtyCards.add(card);
+  changedMetadata.clear();
+ }
+ let changed=discover;
+ const refresh=(card,p)=>{
+  const prior=cardStates.get(card);
+  if(!force&&!dirtyCards.has(card)&&prior?.heading===p)return;
+  const next=parseCard(card,p);
+  if(prior)countCard(prior,-1);
+  cardStates.set(card,next);countCard(next,1);changed=true;
+ };
+ if(discover){for(const [card,p]of cards)refresh(card,p);}
+ else for(const card of dirtyCards){
+  const prior=cardStates.get(card);
+  if(prior&&card.isConnected&&prior.heading.isConnected)refresh(card,prior.heading);
+  else if(prior){countCard(prior,-1);cardStates.delete(card);cardSignatures.delete(card);changed=true;}
+ }
+ discoverCards=false;dirtyCards.clear();activeCards=null;
+ if(changed){
+  visibleCards=cardStates.size;domMarkets=[];
+  for(const state of cardStates.values())if(state.items.length)domMarkets.push(...state.items);
+  captureDiagnostics=diagnosticTotals;
+ }
+ // Reconcile only on native responses. A delayed price cannot overrule
+ // a suspended, incomplete or differently priced market on the page.
+ if(passiveIDs.size){
+  for(const state of cardStates.values()){
+   const id=state.r?.id;
+   if(!passiveIDs.has(id))continue;
+   const disabled=state.card.classList.contains('disabled')||state.card.getAttribute('aria-disabled')==='true';
+   if(!disabled&&!state.diagnostic.marketHeaders)continue;
+   for(const name of MARKET_NAMES){
+    const k=id+'|'+name,e=events.get(k);if(!e)continue;
+    if(disabled||!state.items.some(item=>item.valid&&item.e.market===name&&quoteSignature(item.e)===quoteSignature(e)))forgetMarket(k);
+   }
+  }
+  passiveIDs.clear();
+ }
  while(metadata.size>MAX_MARKETS*2)metadata.delete(metadata.keys().next().value);
  while(seenIDs.size>MAX_MARKETS*2)seenIDs.delete(seenIDs.values().next().value);
- const summary={visibleCards,expandedCards,capturedMarkets:events.size,seenEvents:new Set([...seenIDs,...metadata.keys()]).size,...diagnostic};
+ seenCount=seenIDs.size;for(const id of metadata.keys())if(!seenIDs.has(id))seenCount++;
+ const summary={visibleCards,expandedCards,capturedMarkets:events.size,seenEvents:seenCount,...diagnosticTotals};
  const sig=JSON.stringify(summary);if(sig!==lastCaptureSummary){lastCaptureSummary=sig;log('Capture summary',summary);}
 }
 function listingAssessment(state,now,index){
@@ -508,8 +740,12 @@ function listingAssessment(state,now,index){
  if(!state.r)return {tier:'unknown',label:'Unknown',detail:'Event identity is unavailable. Open the match to analyze.'};
  if(state.diagnostic.ambiguousMarkets||state.diagnostic.incompleteMarkets)return {tier:'unknown',label:'Incomplete',detail:'No suggestion: incomplete or ambiguous winner prices.'};
  const records=index.get(state.r.sport+'|'+state.r.id)||[];
- const eligible=records.map(e=>qualifying(e,now)).filter(Boolean).map(q=>({q,p:getPlan(q)})).filter(x=>x.p).sort((a,b)=>worstNet(b.p)/b.p.budget-worstNet(a.p)/a.p.budget);
- if(eligible.length)return assessment(eligible[0].q,eligible[0].p);
+ let best=null,plan=null;
+ for(const e of records){
+  const q=qualifying(e,now),p=getPlan(q);
+  if(p&&(!plan||worstNet(p)>worstNet(plan))){best=q;plan=p;}
+ }
+ if(best)return assessment(best,plan);
  if(records.some(e=>e.start<=now))return {tier:'neutral',label:'Started',detail:'Pre-match analysis has ended.'};
  if(records.length&&records.every(e=>now-e.at>TTL))return {tier:'neutral',label:'Stale',detail:'Prices are over 5 minutes old. Reopen the native market for a new observation.'};
  if(records.some(e=>e.market==='3-Way Ordinary time'))return {tier:'draw',label:'Draw risk',detail:'Three-way market excluded by default. Betting both teams leaves the draw uncovered.'};
@@ -531,69 +767,186 @@ function renderListings(now){
  const keep=new Set(),index=new Map();
  for(const e of events.values()){const k=e.sport+'|'+e.id;if(!index.has(k))index.set(k,[]);index.get(k).push(e);}
  if(cfg.inline&&cfg.indicators)for(const state of cardStates.values()){
-  const p=state.heading;if(!p.isConnected)continue;keep.add(p);const a=listingAssessment(state,now,index),sig=JSON.stringify(a),prior=listingViews.get(p);
-  if(prior?.signature===sig&&prior.node.parentElement===p)continue;
+  const p=state.heading;if(!p.isConnected)continue;keep.add(p);const a=listingAssessment(state,now,index),prior=listingViews.get(p);
+  if(prior&&prior.node.parentElement===p&&(prior.signal===a||prior.signal.label===a.label&&prior.signal.detail===a.detail&&prior.signal.tier===a.tier))continue;
   if(prior){selfRemoved.add(prior.node);prior.node.remove();}
   const n=el('span',undefined,'twsl-list-signal twsl-tier-'+a.tier);n.dataset.twslOwned='';n.dataset.tier=a.tier;
   n.title=a.detail;n.setAttribute('aria-label',a.label+'. '+a.detail);n.setAttribute('role','img');
   n.append(el('span',a.tier==='unknown'?'○':'●','twsl-dot'));
   // A short label makes meaning available on touch screens and without color.
-  n.append(el('span',a.label,'twsl-signal-label'));p.prepend(n);listingViews.set(p,{signature:sig,node:n});
+  n.append(el('span',a.label,'twsl-signal-label'));liveAnnotations.add(n);p.prepend(n);listingViews.set(p,{signal:a,node:n});
  }
  for(const [p,view]of listingViews)if(!keep.has(p)){selfRemoved.add(view.node);view.node.remove();listingViews.delete(p);}
 }
 
 function updateMetadata(m){
- if(!m?.ID)return;const id=String(m.ID),previous=metadata.get(id)||{},start=stamp(m.startTimestamp);
- const next={start:Number.isFinite(start)?start:previous.start,country:/^[A-Za-z]{2}$/.test(m.countryCode||'')?m.countryCode.toUpperCase():previous.country||''};metadata.set(id,next);
- if(JSON.stringify(previous)!==JSON.stringify(next))for(const [card,state]of cardStates)if(state.r?.id===id)dirtyCards.add(card);
+ if(!m?.ID||!/^\d+$/.test(String(m.ID)))return;const id=String(m.ID),previous=metadata.get(id)||{},start=stamp(m.startTimestamp);
+ const alias=typeof m.alias==='string'?m.alias.toLowerCase():'';
+ const sport=/^[a-z]+(?:-[a-z0-9]+)*$/.test(alias)&&alias!=='popular'?alias:previous.sport;
+ const next={sport,start:Number.isFinite(start)?start:previous.start,country:/^[A-Za-z]{2}$/.test(m.countryCode||'')?m.countryCode.toUpperCase():previous.country||''};metadata.set(id,next);
+ if(previous.start!==next.start||previous.country!==next.country||previous.sport!==sport)changedMetadata.add(id);
 }
+const passiveIDs=new Set();
 function consume(data){
- if(!data||typeof data!=='object')return;
+ if(!isActivePage()||!data||typeof data!=='object'||data.error!=null)return;
  const payload=[data,data.data,data.response].find(x=>x&&(Array.isArray(x.gameBoxesList)||Array.isArray(x.outcomeTypes)))||data;
- for(const box of Array.isArray(payload.gameBoxesList)?payload.gameBoxesList:[])for(const m of Array.isArray(box.matches)?box.matches:[])updateMetadata(m);
+ for(const box of Array.isArray(payload.gameBoxesList)?payload.gameBoxesList:[])for(const m of Array.isArray(box?.matches)?box.matches:[])updateMetadata(m);
  const m=payload.match;
- if(m?.ID){updateMetadata(m);const id=String(m.ID),sport=String(m.alias||'');
-  const markets=(Array.isArray(payload.outcomeTypes)?payload.outcomeTypes:[]).map(market=>({market,name:MARKET_NAMES.find(n=>norm(n)===norm(market.name||market.outcome||''))}));
+ if(m?.ID&&/^\d+$/.test(String(m.ID))){updateMetadata(m);passiveIDs.add(String(m.ID));const id=String(m.ID),sport=metadata.get(id)?.sport||String(m.alias||'');
+  const markets=(Array.isArray(payload.outcomeTypes)?payload.outcomeTypes:[]).filter(Boolean).map(market=>({market,name:MARKET_NAMES.find(n=>norm(n)===norm(market.name||market.outcome||''))}));
   for(const {market,name}of markets){if(!name)continue;
-   if(markets.filter(x=>x.name===name).length>1){events.delete(id+'|'+name);continue;}
-   const e={id,sport,name:String(m.name||''),competition:String(m.competition||''),participants:(Array.isArray(m.ep)?m.ep:[]).map(p=>String(p.name||'')),...metadata.get(id),market:name,at:Date.now(),outcomes:(Array.isArray(market.odds)?market.odds:[]).map(o=>({name:String(o.bettingoffer||o.label||''),odds:Number(o.odds),suspended:o.betIsAllowed!==true||o.active===false||Number(o.is_live)===1||/suspend|closed/i.test(String(o.state||''))}))};
+   if(markets.filter(x=>x.name===name).length>1){forgetMarket(id+'|'+name);continue;}
+   const e={id,name:String(m.name||''),competition:String(m.competition||''),participants:(Array.isArray(m.ep)?m.ep:[]).map(p=>String(p?.name||'')),...metadata.get(id),sport,market:name,at:Date.now(),outcomes:(Array.isArray(market.odds)?market.odds:[]).map(o=>({name:String(o?.bettingoffer||o?.label||''),odds:Number(o?.odds),suspended:o?.betIsAllowed!==true||o.active===false||Number(o.is_live)===1||/suspend|closed/i.test(String(o.state||''))}))};
    if(/^[a-z]+(?:-[a-z0-9]+)*$/.test(sport))remember(e);
   }
- }schedule();
+ }if(m?.ID||changedMetadata.size)schedule();
 }
 function isBookieURL(value){try{const u=new URL(String(value),location.href);return u.origin===location.origin&&u.pathname==='/page.php'&&u.searchParams.get('sid')==='bookieApi';}catch(_){return false;}}
 function hook(){
  const w=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
- try{const f=w.fetch;if(typeof f==='function')w.fetch=function(...args){const p=Reflect.apply(f,this,args);if(isBookieURL(args[0]?.url||args[0]))p.then(r=>{if(r.ok)r.clone().json().then(consume).catch(()=>log('Bookie response was not JSON',{},'DEBUG'));},()=>{});return p;};
- const proto=w.XMLHttpRequest.prototype,open=proto.open,send=proto.send,urls=new WeakMap();
- proto.open=function(method,url,...rest){urls.set(this,isBookieURL(url));return Reflect.apply(open,this,[method,url,...rest]);};
- proto.send=function(...args){if(urls.get(this))this.addEventListener('load',function(){try{if(this.status===200)consume(this.responseType==='json'?this.response:JSON.parse(this.responseText));}catch(_){log('Bookie capture unavailable',{},'DEBUG');}},{once:true});return Reflect.apply(send,this,args);};
- log('Passive Bookie response capture installed');}catch(_){log('Response hook unavailable; DOM capture remains active',{},'WARN');}
+ const current=epoch=>epoch===routeEpoch&&isActivePage();
+ try{
+  const f=w.fetch;
+  if(typeof f==='function')w.fetch=function(...args){
+   const epoch=routeEpoch,p=Reflect.apply(f,this,args);
+   if(isBookieURL(args[0]?.url||args[0])&&current(epoch)){
+    p.then(r=>r.ok&&current(epoch)?r.clone().json():null)
+     .then(data=>{if(data&&current(epoch))consume(data);})
+     .catch(()=>log('Bookie response unavailable',{},'DEBUG'));
+   }
+   return p;
+  };
+ }catch(_){log('Fetch capture unavailable',{},'WARN');}
+ try{
+  const proto=w.XMLHttpRequest?.prototype;if(!proto)return;
+  const open=proto.open,send=proto.send,urls=new WeakMap();
+  proto.open=function(method,url,...rest){urls.set(this,isBookieURL(url));return Reflect.apply(open,this,[method,url,...rest]);};
+  proto.send=function(...args){
+   const epoch=routeEpoch;
+   if(urls.get(this)&&current(epoch))this.addEventListener('loadend',function(){
+    try{if(this.status===200&&current(epoch)&&urls.get(this))consume(this.responseType==='json'?this.response:JSON.parse(this.responseText));}
+    catch(_){log('Bookie capture unavailable',{},'DEBUG');}
+   },{once:true});
+   return Reflect.apply(send,this,args);
+  };
+  log('Passive Bookie response capture installed');
+ }catch(_){log('XHR capture unavailable. DOM capture remains active.',{},'WARN');}
 }
-function schedule(discover=false){if(discover===true)discoverCards=true;if(!ready)return;if(!frame)frame=requestAnimationFrame(()=>{frame=0;if(!document.body)return;try{mount();safeScan(false);render();}catch(error){reportRuntime('page update',error);}});}
+function schedule(discover=false){
+ if(discover===true)discoverCards=true;
+ if(!ready||frame||!isActivePage())return;
+ frame=requestAnimationFrame(()=>{
+  frame=0;if(!document.body||!isActivePage())return;
+  try{mount();safeScan(false);render();}catch(error){reportRuntime('page update',error);}
+ });
+}
 function sportFamily(s){const n=norm(s).replace(/ /g,'');return ({football:'soccer',soccer:'soccer',americanfootball:'americanfootball',basketball:'basketball',baseball:'baseball',icehockey:'icehockey',tennis:'tennis',cricket:'cricket',mma:'mma',mixedmartialarts:'mma',boxing:'boxing',rugbyleague:'rugbyleague',rugbyunion:'rugbyunion',aussierules:'aussierules'})[n]||'';}
+const externalIndex=new Map();
+let nextExternalExpiry=Infinity,abortExternal=null,providerSummary='',forgetButton;
+function externalKey(family,participants){return family+'|'+participants.map(norm).sort().join('|');}
+function reindexExternal(now=Date.now()){
+ externalIndex.clear();nextExternalExpiry=Infinity;externalRevision++;
+ for(const [id,x] of external){
+  const start=stamp(x.commence_time);
+  if(!Number.isFinite(start)||start<=now){external.delete(id);continue;}
+  const rows=[];
+  for(const b of x.bookmakers){
+   for(const m of b.markets){
+    if(m.key!=='h2h')continue;
+    const at=m.last_update||b.last_update,observed=stamp(at),expiry=observed+TTL+1;
+    if(!Number.isFinite(observed)||observed>now+30000||expiry<=now)continue;
+    const out=m.outcomes;
+    if(!Array.isArray(out)||![2,3].includes(out.length)||out.some(o=>!o||typeof o.name!=='string'||!Number.isFinite(o.price)||o.price<=1))continue;
+    rows.push({book:b.title||b.key,outcomes:out,at});nextExternalExpiry=Math.min(nextExternalExpiry,expiry,start);
+   }
+  }
+  if(!rows.length){external.delete(id);continue;}
+  const k=externalKey(x.sport_key.split('_')[0],[x.home_team,x.away_team]);
+  if(!externalIndex.has(k))externalIndex.set(k,[]);
+  externalIndex.get(k).push({start,rows});
+ }
+}
 function externalMatch(e){
+ if(!externalIndex.size)return null;
  const family=sportFamily(e.sport);if(!family)return null;
- const candidates=[...external.values()].filter(x=>String(x.sport_key).startsWith(family+'_')&&Math.abs(stamp(x.commence_time)-e.start)<=5*60000&&[x.home_team,x.away_team].map(norm).sort().join('|')===e.participants.map(norm).sort().join('|'));
+ const bucket=externalIndex.get(externalKey(family,e.participants));if(!bucket)return null;
+ const candidates=bucket.filter(x=>Math.abs(x.start-e.start)<=300000);
  if(candidates.length!==1)return null;
- const x=candidates[0],rows=[];
- for(const b of x.bookmakers||[])for(const m of b.markets||[]){if(m.key!=='h2h')continue;const age=Date.now()-stamp(m.last_update||b.last_update);if(!Number.isFinite(age)||age< -30000||age>TTL)continue;
-  const out=m.outcomes||[];if(out.length!==e.outcomes.length||out.some(o=>!Number.isFinite(o.price)||o.price<=1)||out.map(o=>norm(o.name)).sort().join('|')!==e.outcomes.map(o=>norm(o.name)).sort().join('|'))continue;
-  rows.push({book:b.title||b.key,outcomes:out,at:m.last_update||b.last_update});
- }return rows.length?{x,rows}:null;
+ const names=e.outcomes.map(o=>norm(o.name)).sort().join('|');
+ const rows=candidates[0].rows.filter(r=>r.outcomes.length===e.outcomes.length&&r.outcomes.map(o=>norm(o.name)).sort().join('|')===names);
+ return rows.length?{rows}:null;
+}
+function renderProvider(){
+ text(keyStatusBox,keyStatus);text(providerBox,providerStatus);
+ if(!externalSettings.open||settings.hidden||cfg.collapsed)return;
+ const summary=[providerStatus,quotaText(),catalog.length,cfg.externalLimit,events.size,visibleCards,cfg.sports.join(',')].join('|');
+ if(summary===providerSummary&&!rosterChanged)return;
+ providerSummary=summary;
+ const quotaSummary=quotaText();
+ text(providerSettingsBox,[providerStatus,quotaSummary&&!providerStatus.includes(quotaSummary)?quotaSummary:'',
+  catalog.length?relevantSports().length+' relevant competitions. Up to '+cfg.externalLimit+' per manual check. One region and market cost up to one credit per uncached competition.':'Key testing loads the sports catalog without using odds credits.'].filter(Boolean).join(' '));
+}
+function cancelExternal(){
+ if(!busy)return;
+ stopped=true;stopButton.disabled=true;abortExternal?.();providerStatus='External check stopped.';renderProvider();
+}
+function checkRun(epoch){
+ if(stopped||epoch!==routeEpoch||!isActivePage())throw new Error('External check stopped.');
+}
+function sendExternal(url){
+ // Exactly one transport per request. Cancellation rejects immediately even
+ // if the platform bridge cannot physically abort an already dispatched GET.
+ return new Promise((resolve,reject)=>{
+  let done=false,abort;
+  const finish=(error,r)=>{
+   if(done)return;done=true;clearTimeout(timer);abortExternal=null;
+   if(error){reject(error);return;}
+   resolve({status:Number(r?.status)||0,text:r?.responseText??r?.response,headers:r?.responseHeaders});
+  };
+  const stop=message=>{finish(new Error(message));try{abort?.();}catch(_){}};
+  const fail=()=>finish(new Error(providerError(0)));
+  const ok=r=>finish(null,r);
+  const timeout=()=>stop('External request timed out after 20 seconds.');
+  const timer=setTimeout(timeout,20000);
+  abortExternal=()=>stop('External check stopped.');
+  try{
+   if(typeof PDA_httpGet==='function'){
+    Promise.resolve(PDA_httpGet(url,{Accept:'application/json'})).then(ok,fail);
+    return;
+   }
+   const gm=typeof GM_xmlhttpRequest==='function'?GM_xmlhttpRequest:typeof GM!=='undefined'&&typeof GM?.xmlHttpRequest==='function'?GM.xmlHttpRequest.bind(GM):null;
+   if(gm){
+    const h=gm({method:'GET',url,anonymous:true,redirect:'error',timeout:20000,onload:ok,onerror:fail,ontimeout:timeout,onabort:()=>finish(new Error('External check stopped.'))});
+    abort=()=>h?.abort?.();
+    if(h&&typeof h.then==='function')h.then(r=>{if(r&&typeof r==='object'&&'status'in r)ok(r);},fail);
+    return;
+   }
+   const controller=new AbortController();abort=()=>controller.abort();
+   fetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:controller.signal})
+    .then(async r=>({status:r.status,responseText:await r.text(),responseHeaders:r.headers})).then(ok,fail);
+  }catch(_){fail();}
+ });
+}
+function validProviderRows(path,rows){
+ if(!Array.isArray(rows))return false;
+ if(path==='sports/')return rows.every(x=>x&&typeof x.key==='string'&&/^[a-z0-9_-]+$/i.test(x.key)&&typeof x.active==='boolean');
+ return rows.every(x=>x&&typeof x.id==='string'&&x.id&&typeof x.home_team==='string'&&typeof x.away_team==='string'&&
+  (x.sport_key==null||typeof x.sport_key==='string')&&Number.isFinite(stamp(x.commence_time))&&Array.isArray(x.bookmakers)&&
+  x.bookmakers.every(b=>b&&Array.isArray(b.markets)&&b.markets.every(m=>m&&typeof m.key==='string'&&Array.isArray(m.outcomes))));
 }
 function quotaText(){return Number.isFinite(quota.remaining)?`${quota.remaining} credits remaining`:'';}
 function readQuota(headers){
  for(const [field,name]of [['remaining','x-requests-remaining'],['used','x-requests-used'],['last','x-requests-last']]){
-  const value=typeof headers?.get==='function'?headers.get(name):String(headers||'').match(new RegExp('(?:^|\\r?\\n)'+name+':\\s*(\\d+)','i'))?.[1];
+  const value=typeof headers?.get==='function'?headers.get(name):headers&&typeof headers==='object'?Object.entries(headers).find(([k])=>k.toLowerCase()===name)?.[1]:String(headers||'').match(new RegExp('(?:^|\\r?\\n)'+name+':\\s*(\\d+)','i'))?.[1];
   if(value!==undefined&&value!==null&&/^\d+$/.test(String(value)))quota[field]=Number(value);
  }
 }
+const providerMessages={MISSING_KEY:'The external provider did not receive a key.',INVALID_KEY:'The Odds API key is invalid or not associated with a subscription.',DEACTIVATED_KEY:'The Odds API key has been deactivated.',OUT_OF_USAGE_CREDITS:'The external account has no usage credits remaining.',EXCEEDED_FREQ_LIMIT:'The external provider rate limit was reached. Try again later.',INVALID_REGION:'The provider rejected the bookmaker region.',INVALID_MARKET:'The provider does not support the requested market.',INVALID_MARKET_COMBO:'This competition does not support head-to-head odds.',UNKNOWN_SPORT:'The external competition is no longer available.',INVALID_SPORT:'The external competition identifier was rejected.'};
 function providerError(status,data){
  const code=data&&typeof data==='object'?data.error_code:'';
- const known={MISSING_KEY:'The external provider did not receive a key.',INVALID_KEY:'The Odds API key is invalid or not associated with a subscription.',DEACTIVATED_KEY:'The Odds API key has been deactivated.',OUT_OF_USAGE_CREDITS:'The external account has no usage credits remaining.',EXCEEDED_FREQ_LIMIT:'The external provider rate limit was reached. Try again later.',INVALID_REGION:'The provider rejected the bookmaker region.',INVALID_MARKET:'The provider does not support the requested market.',INVALID_MARKET_COMBO:'This competition does not support head-to-head odds.',UNKNOWN_SPORT:'The external competition is no longer available.',INVALID_SPORT:'The external competition identifier was rejected.'};
- if(Object.prototype.hasOwnProperty.call(known,code))return known[code];
+
+ if(typeof code==='string'&&Object.prototype.hasOwnProperty.call(providerMessages,code))return providerMessages[code];
+ if(status===200)return 'The provider reported an error. Check the key and plan.';
  if(status===401)return 'Key rejected (HTTP 401). Recheck your The Odds API key.';
  if(status===402)return 'External quota unavailable (HTTP 402). Check your provider account.';
  if(status===403)return 'Provider denied access (HTTP 403). Check your key and account.';
@@ -602,53 +955,85 @@ function providerError(status,data){
  return `External provider returned HTTP ${status}. The scan stopped.`;
 }
 async function request(path,params={},maxAge=TTL,force=false,cacheID=''){
+ const epoch=routeEpoch;checkRun(epoch);
+ if(!key||!/^sports\/(?:[a-z0-9_-]+\/odds\/)?$/i.test(path))throw new Error('Invalid provider request.');
  const cacheKey=cacheID||path+'?'+new URLSearchParams(params),c=cache.get(cacheKey);
- if(!force&&c&&Date.now()-c.at<maxAge&&(!params.commenceTimeTo||stamp(c.windowTo)>=Date.now()+DAY)){log('External cache used',{path,count:c.data.length},'DEBUG');return c.data;}
- // Provider request pacing only. No timer is used to wait for page content.
- const delay=Math.max(0,250-(Date.now()-lastExternalRequestAt));if(delay)await new Promise(resolve=>setTimeout(resolve,delay));lastExternalRequestAt=Date.now();
- const url=new URL('https://api.the-odds-api.com/v4/'+path);for(const [k,v]of Object.entries({...params,apiKey:key}))url.searchParams.set(k,v);
- log('External request started',{path,region:params.regions||null});
+ if(!force&&c&&Date.now()-c.at<maxAge&&(!params.commenceTimeTo||stamp(c.windowTo)>=Date.now()+DAY))return c.data;
+ if(path!=='sports/'&&quota.remaining===0)throw new Error('No external credits remaining. Scan stopped.');
+ // Provider pacing only, never a wait for the DOM.
+ const delay=250-(Date.now()-lastExternalRequestAt);if(delay>0)await new Promise(resolve=>setTimeout(resolve,delay));
+ checkRun(epoch);lastExternalRequestAt=Date.now();
+ const url=new URL('https://api.the-odds-api.com/v4/'+path);
+ for(const [k,v]of Object.entries({...params,apiKey:key}))url.searchParams.set(k,v);
+ const route=path==='sports/'?'/v4/sports/':'/v4/sports/{sport}/odds/';
+ const start=performance.now();let status=0,code='';
  try{
-  const gm=typeof GM_xmlhttpRequest==='function'?GM_xmlhttpRequest:typeof GM!=='undefined'&&typeof GM.xmlHttpRequest==='function'?GM.xmlHttpRequest.bind(GM):null;
-  let response;
-  if(gm)response=await new Promise((resolve,reject)=>{
-   let done=false,handle;const finish=(error,r)=>{if(done)return;done=true;clearTimeout(timer);error?reject(error):resolve({status:r.status,text:r.responseText??r.response,headers:r.responseHeaders});};
-   // Network watchdog only, never used for DOM discovery.
-   const timer=setTimeout(()=>{finish(new Error('External request timed out after 20 seconds.'));try{handle?.abort?.();}catch(_){}},20000);
-   try{handle=gm({method:'GET',url:url.href,anonymous:true,timeout:20000,onload:r=>finish(null,r),onerror:()=>finish(new Error(providerError(0))),ontimeout:()=>finish(new Error('External request timed out after 20 seconds.')),onabort:()=>finish(new Error('External request was cancelled.'))});
-    if(handle&&typeof handle.then==='function')handle.then(r=>{if(r&&typeof r==='object'&&'status'in r)finish(null,r);},()=>finish(new Error(providerError(0))));
-   }catch(_){finish(new Error(providerError(0)));}
-  });
-  else{
-   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);
-   try{const r=await fetch(url.href,{credentials:'omit',referrerPolicy:'no-referrer',signal:controller.signal});response={status:r.status,text:await r.text(),headers:r.headers};}
-   catch(_){throw new Error(controller.signal.aborted?'External request timed out after 20 seconds.':providerError(0));}finally{clearTimeout(timer);}
+  const response=await sendExternal(url.href);checkRun(epoch);
+  status=response.status;readQuota(response.headers);
+  let data;
+  try{data=typeof response.text==='string'?JSON.parse(response.text):response.text;}
+  catch(_){throw new Error(status===200?'The external provider returned invalid JSON.':providerError(status));}
+  if(status!==200||data?.error!=null||data?.error_code!=null){
+   code=typeof data?.error_code==='string'&&Object.prototype.hasOwnProperty.call(providerMessages,data.error_code)?data.error_code:'PROVIDER_ERROR';
+   throw new Error(providerError(status,data));
   }
-  readQuota(response.headers);
-  let data;try{data=typeof response.text==='string'?JSON.parse(response.text):response.text;}catch(_){if(response.status!==200)throw new Error(providerError(response.status));throw new Error('External provider returned invalid JSON.');}
-  if(response.status!==200)throw new Error(providerError(response.status,data));
-  if(!Array.isArray(data))throw new Error('External provider returned an unexpected response.');
+  if(!validProviderRows(path,data))throw new Error('The external provider returned an unexpected response.');
   if(!cache.has(cacheKey)&&cache.size>=100)cache.delete(cache.keys().next().value);
-  cache.set(cacheKey,{at:Date.now(),windowTo:params.commenceTimeTo,data});log('External response',{path,status:response.status,count:data.length,...quota});return data;
- }catch(e){log('External request failed',{path,reason:e.message},'WARN');throw e;}
+  cache.set(cacheKey,{at:Date.now(),windowTo:params.commenceTimeTo,data});
+  log('External response',{route,status,ms:Math.round(performance.now()-start),count:data.length,...quota});
+  return data;
+ }catch(error){
+  if(force||status===401||status===403)cache.delete(cacheKey);
+  if(status===401||status===403||['INVALID_KEY','DEACTIVATED_KEY'].includes(code))cache.delete('sports/?');
+  log('External request ended',{route,status,ms:Math.round(performance.now()-start),code:stopped?'STOPPED':code||'NO_VALID_DATA'},'WARN');
+  throw error;
+ }
 }
-async function activateKey(){
- const entered=fields.key.value.trim();if(!entered)throw new Error('Paste your The Odds API key in External odds settings.');
- if(/[\s\u0000-\u001f\u007f]/.test(entered)||entered.length>256)throw new Error('The key contains spaces or invalid characters. Paste only the key.');
- if(entered!==key){cache.clear();external.clear();catalog=[];quota={};externalLoaded=false;scanComplete=false;key=entered;}
- if(cfg.providerRegion!==fields.providerRegion.value){external.clear();externalLoaded=false;scanComplete=false;cfg.providerRegion=fields.providerRegion.value;}
- fields.key.value=key;
+function clearExternal(){
+ cache.clear();external.clear();catalog=[];quota={};externalLoaded=false;scanComplete=false;
+ externalScanCursor=0;externalScanGroup='';providerSummary='';reindexExternal();
+}
+function syncKeyField(){
+ fields.key.value='';
+ fields.key.placeholder=key?'Key loaded. Type to replace.':'Paste The Odds API key';
+}
+function activateKey(){
+ const entered=fields.key.value.trim()||key;
+ if(!entered)throw new Error('Paste your The Odds API key in External odds settings.');
+ if(/[\s\u0000-\u001f\u007f]/.test(entered)||entered.length>256)throw new Error('Paste only the external API key.');
+ if(/^[a-z0-9]{16}$/i.test(entered))throw new Error('This looks like a Torn key. Paste only a key from The Odds API.');
+ if(entered!==key){clearExternal();key=entered;if(keyState==='saved')keyState='changed';}
+ const oldRegion=cfg.providerRegion,oldLimit=cfg.externalLimit;
+ if(cfg.providerRegion!==fields.providerRegion.value){
+  external.clear();externalLoaded=false;scanComplete=false;cfg.providerRegion=fields.providerRegion.value;reindexExternal();
+ }
+ syncKeyField();
  const limit=Number(fields.externalLimit.value);if(Number.isInteger(limit)&&limit>=1&&limit<=20)cfg.externalLimit=limit;
- const saved=await put('key',rememberBox.checked?key:'',true);await savePrefs();
- return rememberBox.checked?(saved?'Key saved.':'Key active for this session; protected storage unavailable.'):(saved?'Key active for this session.':'Key active for this session; any older saved key could not be cleared.');
+ if(oldRegion!==cfg.providerRegion||oldLimit!==cfg.externalLimit)void savePrefs();
 }
-function setBusy(value){busy=value;for(const n of [testButton,externalButton,fields.key,fields.providerRegion,rememberBox])if(n)n.disabled=value;if(stopButton){stopButton.hidden=!value;stopButton.disabled=stopped;}render();}
+async function persistVerifiedKey(){
+ if(!canRemember)return 'Key active for this session.';
+ const remember=rememberBox.checked;
+ if(!remember&&keyState==='unread')return 'Key active for this session. Saved key was unreadable and left untouched.';
+ const saved=await storeKey(remember?key:'');
+ return saved?(remember?'Key saved.':'Key active for this session.'):'Key active for this session. Saved key could not be updated.';
+}
+function setBusy(value){
+ busy=value;
+ for(const n of [testButton,externalButton,fields.key,fields.providerRegion,fields.externalLimit,forgetButton])if(n)n.disabled=value;
+ rememberBox.disabled=value||!canRemember;
+ stopButton.hidden=!value;stopButton.disabled=stopped;render();
+}
 async function loadSports(){
- if(busy)return;stopped=false;setBusy(true);note('');
- try{keyStatus='Testing key...';render();const saved=await activateKey();catalog=await request('sports/',{},DAY,true);
-  const count=catalog.filter(s=>s.active&&!s.has_outrights).length;keyStatus=`Key verified. ${saved}`;providerStatus=`${count} active competitions. ${quotaText()||'Quota headers unavailable.'}`;
-  log('External key verified',{competitions:count,...quota});
- }catch(e){keyStatus=e.message;providerStatus='External setup needs attention.';}
+ if(busy||!isActivePage())return;
+ const epoch=routeEpoch;stopped=false;setBusy(true);note('');
+ try{
+  activateKey();keyStatus='Testing key...';renderProvider();
+  catalog=await request('sports/',{},DAY,true);checkRun(epoch);
+  const saved=await persistVerifiedKey();checkRun(epoch);
+  const count=catalog.filter(s=>s.active&&!s.has_outrights).length;
+  keyStatus='Key verified. '+saved;providerStatus=count+' active competitions. '+(quotaText()||'Quota headers unavailable.');
+ }catch(e){keyStatus=stopped?'External check stopped.':e.message;providerStatus=stopped?'External check stopped.':'External setup needs attention.';}
  finally{setBusy(false);}
 }
 function relevantSports(){
@@ -656,9 +1041,9 @@ function relevantSports(){
  return catalog.filter(s=>s.active&&!s.has_outrights&&typeof s.key==='string'&&[...families].some(f=>s.key.startsWith(f+'_')));
 }
 async function refreshExternal(){
- if(busy)return;stopped=false;setBusy(true);note('');let done=0,sports=[];
+ if(busy||!isActivePage())return;const epoch=routeEpoch;stopped=false;setBusy(true);note('');let done=0,sports=[];
  try{
-  const saved=await activateKey();catalog=await request('sports/',{},DAY);keyStatus=`Key verified. ${saved}`;
+  activateKey();catalog=await request('sports/',{},DAY);checkRun(epoch);const saved=await persistVerifiedKey();checkRun(epoch);keyStatus=`Key verified. ${saved}`;
   const relevant=relevantSports(),group=JSON.stringify([relevant.map(s=>s.key),cfg.providerRegion]);
   if(group!==externalScanGroup){externalScanCursor=0;externalScanGroup=group;}
   sports=relevant.slice(externalScanCursor,externalScanCursor+cfg.externalLimit);if(!sports.length)sports=relevant.slice(0,cfg.externalLimit);
@@ -668,10 +1053,12 @@ async function refreshExternal(){
   for(const s of sports){
    if(stopped)break;const cacheID=`odds:${s.key}:${cfg.providerRegion}`,cached=cache.get(cacheID);
    if(quota.remaining===0&&!(cached&&Date.now()-cached.at<TTL))throw new Error('No external credits remaining. Scan stopped.');
-   providerStatus=`Checking external odds: ${done}/${sports.length} competitions`;render();
+   providerStatus=`Checking external odds: ${done}/${sports.length} competitions`;renderProvider();
    // Extra TTL at the end makes cached responses cover the whole next-24h window.
    const from=Date.now(),rows=await request('sports/'+encodeURIComponent(s.key)+'/odds/',{regions:cfg.providerRegion,markets:'h2h',oddsFormat:'decimal',dateFormat:'iso',commenceTimeFrom:new Date(from).toISOString().replace(/\.\d{3}Z$/,'Z'),commenceTimeTo:new Date(from+DAY+TTL).toISOString().replace(/\.\d{3}Z$/,'Z')},TTL,false,cacheID);
-   for(const x of rows)if(x&&x.id&&x.home_team&&x.away_team)external.set(x.id,{...x,sport_key:x.sport_key||s.key});
+   checkRun(epoch);
+   for(const [id,x] of external)if(x.sport_key===s.key)external.delete(id);
+   for(const x of rows)if(x.id&&x.home_team&&x.away_team&&(!x.sport_key||x.sport_key===s.key))external.set(x.id,{...x,sport_key:x.sport_key||s.key});
    while(external.size>1500)external.delete(external.keys().next().value);
    externalLoaded=true;done++;
   }
@@ -681,40 +1068,43 @@ async function refreshExternal(){
   log('External scan finished',{completed:done,total:sports.length,fixtures:external.size,partial:!scanComplete,...quota});
  }catch(e){providerStatus=`External scan stopped (${done}/${sports.length}): ${e.message}`;keyStatus=done?keyStatus:e.message;log('External scan stopped',{completed:done,total:sports.length},'WARN');
   if(!key){showSettings(true);externalSettings.open=true;}
- }finally{setBusy(false);}
+ }finally{if(done)reindexExternal();setBusy(false);}
 }
 function updateOptions(box,values,selected){
- const sig=JSON.stringify(values);if(box.dataset.options===sig)return;
- const chosen=box.dataset.options===undefined?selected:[...box.selectedOptions].map(o=>o.value);
+ const sig=JSON.stringify(values);if(box._twslOptions===sig)return;
+ const chosen=box._twslOptions===undefined?selected:[...box.selectedOptions].map(o=>o.value);
  // Preserve unsaved choices, including temporarily absent options.
  const prior=new Map([...box.options].map(o=>[o.value,o.textContent]));
  for(const value of chosen)if(!values.some(v=>v[0]===value))values.push([value,prior.get(value)||value]);
- box.dataset.options=JSON.stringify(values);box.replaceChildren();
- for(const [value,label]of values){const o=el('option',label);o.value=value;o.selected=chosen.includes(value);box.append(o);}
+ box._twslOptions=sig;const fragment=document.createDocumentFragment(),chosenSet=new Set(chosen);
+ for(const [value,label]of values){const o=el('option',label);o.value=value;o.selected=chosenSet.has(value);fragment.append(o);}box.replaceChildren(fragment);
 }
 function unmatchedLabel(){return !externalLoaded?(busy?'External: checking...':'External: not checked.'):(scanComplete?'External: no fresh matching quote.':'External: no match in loaded data.');}
 function scheduleExpiry(now){
- clearTimeout(expiryTimer);let next=Infinity;
+ let next=Infinity;
  const consider=t=>{if(Number.isFinite(t)&&t>now)next=Math.min(next,t);};
  for(const e of events.values()){consider(e.at+TTL+1);consider(e.start);consider(e.start-DAY);}
  for(const r of journal)if(r.result==='pending')consider(r.start);
- for(const e of external.values())for(const b of e.bookmakers||[])for(const m of b.markets||[])if(m.key==='h2h')consider(stamp(m.last_update||b.last_update)+TTL+1);
+ consider(nextExternalExpiry);
+ if(next===expiryAt)return;
+ clearTimeout(expiryTimer);expiryAt=next;
  // A deadline for data expiry only. DOM discovery is observer-driven.
- if(next<Infinity)expiryTimer=setTimeout(()=>render(),Math.max(1,Math.min(2147483647,next-now)));
+ if(next<Infinity)expiryTimer=setTimeout(()=>{expiryAt=0;render();},Math.max(1,Math.min(2147483647,next-now)));
 }
 function renderContent(){
- if(!root)return;metrics.renders++;const now=Date.now(),ranked=rankings(now),matched=ranked.map(q=>externalMatch(q.e));
+ if(!root)return;metrics.renders++;const now=Date.now();
+ if(now>=nextExternalExpiry)reindexExternal(now);
+ const showRanked=!cfg.collapsed&&!home.hidden&&rankedGroup.open;
+ const ranked=showRanked||cfg.inlineScope==='top5'?rankings(now):[];
  capturePaperPlans(now);renderInline(now,ranked);renderListings(now);renderJournal();
- const seen=new Set([...seenIDs,...metadata.keys()]).size,fresh=[...events.values()].filter(e=>now-e.at<=TTL&&e.start>now).length;
- text(coverageBox,`${fresh} fresh markets · ${seen} events seen · PARTIAL`);
+ let fresh=0;for(const e of events.values())if(now-e.at<=TTL&&e.start>now)fresh++;
+ text(coverageBox,`${fresh} fresh markets · ${seenCount} events seen · PARTIAL`);
  text(coverageDetails,`${events.size} complete markets captured this session; ${visibleCards} cards currently loaded, ${expandedCards} with winner markets expanded. Open sports and expand matches to collect more. Capture is partial, never all Torn events. Prices expire after 5 minutes. Reopen a market to observe it again.`);
- text(keyStatusBox,keyStatus);
- text(providerBox,providerStatus);
- const count=catalog.filter(s=>s.active&&!s.has_outrights).length,quotaSummary=quotaText();
- text(providerSettingsBox,[providerStatus,quotaSummary&&!providerStatus.includes(quotaSummary)?quotaSummary:'',count?`${relevantSports().length} relevant competitions; up to ${cfg.externalLimit} per manual batch. One market and one region: at most one credit per uncached competition. Key tests use no odds credits.`:'Key testing loads the sports catalog without using odds credits.'].filter(Boolean).join(' '));
- const sig=JSON.stringify([ranked,matched,unmatchedLabel(),cfg.budget,cfg.splitMode,cfg.favoriteShare,cfg.marketScope]);
+ renderProvider();
+ if(showRanked){
+ const sig=JSON.stringify([!!fresh,ranked.map(q=>[quoteSignature(q.e),q.e.at,q.e.competition,q.e.name]),externalRevision,unmatchedLabel(),cfg.budget,cfg.splitMode,cfg.favoriteShare,cfg.marketScope]);
  if(sig!==lastRender){
-  lastRender=sig;const opened=new Set([...resultBox.querySelectorAll('details[open]')].map(n=>n.dataset.event));resultBox.replaceChildren();
+  const matched=ranked.map(q=>externalMatch(q.e));lastRender=sig;const opened=new Set([...resultBox.querySelectorAll('details[open]')].map(n=>n.dataset.event));resultBox.replaceChildren();
   for(const [i,q]of ranked.entries()){
    const card=el('article'),a=el('a',`${i+1}. ${q.e.name}`,'twsl-match');a.href='https://www.torn.com/page.php?sid=bookie#/'+encodeURIComponent(q.e.sport)+'/'+q.e.id;card.append(a);
    card.append(el('div',`${q.favorite.name} x${q.favorite.odds.toFixed(2)} · Opponent x${q.underdog.odds.toFixed(2)}`,'twsl-torn'));
@@ -730,10 +1120,14 @@ function renderContent(){
   }
   if(!ranked.length)resultBox.append(el('p',fresh?'No captured markets meet your filters.':'Open a Bookie match to capture a fresh winner market.'));
  }
+ }
+ if(rosterChanged){
  const unique=[...new Map([...events.values()].map(e=>[e.id,e])).values()];
  updateOptions(sportBox,[...new Set(unique.map(e=>e.sport))].sort().map(s=>[s,s]),cfg.sports);
  updateOptions(eventBox,unique.map(e=>[e.id,e.name]),cfg.events);
- root.dataset.twslView=cfg.collapsed?'collapsed':'expanded';clamp();scheduleExpiry(now);
+ rosterChanged=false;
+ }
+ scheduleExpiry(now);
 }
 function clamp(){
  if(!root)return;const v=viewportBounds(),width=cfg.collapsed?48:Math.min(380,Math.max(48,v.width-16)),height=cfg.collapsed?48:Math.min(root.offsetHeight||300,v.height-16);
@@ -744,10 +1138,10 @@ function clamp(){
 function drag(handle){let d=null,ignore=false;
  handle.addEventListener('pointerdown',e=>{if(e.button!==0||e.target.closest('button')&&e.target!==handle)return;ignore=false;uiTouched=true;d={id:e.pointerId,x:e.clientX,y:e.clientY,left:cfg.x,top:cfg.y,moved:false};try{handle.setPointerCapture(e.pointerId);}catch(_){} });
  handle.addEventListener('pointermove',e=>{if(!d||d.id!==e.pointerId)return;const dx=e.clientX-d.x,dy=e.clientY-d.y;if(Math.hypot(dx,dy)>5)d.moved=true;if(d.moved){cfg.x=d.left+dx;cfg.y=d.top+dy;clamp();}});
- const end=e=>{if(!d||d.id!==e.pointerId)return;ignore=d.moved;d=null;void savePrefs();};handle.addEventListener('pointerup',end);handle.addEventListener('pointercancel',end);
+ const end=e=>{if(!d||d.id!==e.pointerId)return;ignore=d.moved;d=null;if(ignore)void savePrefs();};handle.addEventListener('pointerup',end);handle.addEventListener('pointercancel',end);
  handle.addEventListener('click',e=>{if(ignore){e.preventDefault();e.stopImmediatePropagation();ignore=false;}},true);
 }
-function showSettings(open){settings.hidden=!open;home.hidden=open;gearButton.setAttribute('aria-expanded',String(open));body.scrollTop=0;clamp();}
+function showSettings(open){settings.hidden=!open;home.hidden=open;gearButton.setAttribute('aria-expanded',String(open));body.scrollTop=0;if(open)renderProvider();if(!open&&rankedGroup.open)render();else clamp();}
 function field(parent,name,label,type,value){
  const wrap=el('label',label),n=el('input');n.type=type;n.id='twsl-'+name;n.value=value;n.autocomplete='off';wrap.htmlFor=n.id;wrap.append(n);parent.append(wrap);fields[name]=n;return n;
 }
@@ -761,7 +1155,7 @@ async function saveFilters(){
  if(![min,max,dog].every(x=>Number.isFinite(x)&&x>1&&x<=1e6)||min>max){text(filterStatusBox,'Use multipliers greater than 1, with minimum no larger than maximum.');return;}
  if(fields.region.value==='country'&&!/^[A-Z]{2}$/.test(country)){text(filterStatusBox,'Enter a two-letter country code, such as GB or BR.');fields.country.focus();return;}
  cfg={...cfg,min,max,dog,country,oddsFilters:fields.oddsFilters.checked,sex:fields.sex.value,region:fields.region.value,sports:[...sportBox.selectedOptions].map(o=>o.value),events:[...eventBox.selectedOptions].map(o=>o.value)};
- const saved=await savePrefs();text(filterStatusBox,saved?'Filters saved.':'Filters applied for this session; saving failed.');log('Filters applied',{sports:cfg.sports.length,events:cfg.events.length,countryMode:cfg.region});render();
+ render();const saved=await savePrefs();text(filterStatusBox,saved?'Filters saved.':'Filters applied for this session; saving failed.');log('Filters applied',{sports:cfg.sports.length,events:cfg.events.length,countryMode:cfg.region});
 }
 async function savePlanSettings(){
  const budget=parseAmount(fields.budget.value);
@@ -770,7 +1164,8 @@ async function savePlanSettings(){
  render();const saved=await savePrefs();text(planStatusBox,saved?'Inline plan settings saved.':'Plan settings applied for this session; saving failed.');log('Inline plan settings applied',{budget,mode:cfg.splitMode,inline:cfg.inline,marketScope:cfg.marketScope});
 }
 function resetFilters(){
- Object.assign(cfg,{oddsFilters:false,min:1.3,max:2.5,dog:4,sex:'both',region:'all',country:'',sports:[],events:[],inlineScope:'all'});
+ cfg={...cfg,oddsFilters:false,min:1.3,max:2.5,dog:4,sex:'both',region:'all',country:'',sports:[],events:[],inlineScope:'all'};
+ for(const box of [sportBox,eventBox])for(const o of box.options)o.selected=false;
  syncFields();render();void savePrefs().then(ok=>text(filterStatusBox,ok?'Filters reset. Losses and draw risks still reflect the actual market.':'Filters reset for this session.'));
 }
 function mount(){
@@ -823,14 +1218,14 @@ function mount(){
  const token=button('🎟️',()=>{uiTouched=true;cfg.collapsed=false;render();void savePrefs();});token.id='tw-shortlist-token';token.title='Open Bookie shortlist; drag to move';token.setAttribute('aria-label','Open Bookie shortlist');drag(token);
  const bar=el('div',undefined,'twsl-bar');gearButton=button('⚙️',()=>showSettings(settings.hidden));gearButton.id='twsl-settings-toggle';gearButton.title='Settings';gearButton.setAttribute('aria-label','Settings');gearButton.setAttribute('aria-expanded','false');
  const minimize=button('−',()=>{uiTouched=true;cfg.collapsed=true;render();placeTicket();void savePrefs();});minimize.setAttribute('aria-label','Minimize shortlist');bar.append(el('strong','🎟️ Bookie shortlist'),gearButton,minimize);drag(bar);
- body=el('div',undefined,'twsl-body');runtimeStatus=el('p',undefined,'twsl-runtime-status');runtimeStatus.setAttribute('role','status');runtimeStatus.hidden=true;body.append(runtimeStatus);home=el('div');settings=el('section');settings.hidden=true;
+ body=el('div',undefined,'twsl-body');runtimeStatus=el('p',undefined,'twsl-runtime-status');runtimeStatus.setAttribute('role','status');runtimeStatus.hidden=true;storageAlert=el('p',undefined,'twsl-coverage');storageAlert.hidden=true;storageAlert.setAttribute('role','status');body.append(runtimeStatus,storageAlert);home=el('div');settings=el('section');settings.hidden=true;
  statusBox=el('div');statusBox.setAttribute('role','status');statusBox.hidden=true;
  const actions=el('div',undefined,'twsl-actions');externalButton=button('Check external odds',()=>void refreshExternal());externalButton.id='twsl-check-external';
  const recheck=button('Recheck',()=>{safeScan(true);render();note('Captured data rechecked. Open or reopen matches to capture prices.');});recheck.title='Recheck loaded markets; this does not request new prices';
- stopButton=button('Stop',()=>{stopped=true;stopButton.disabled=true;providerStatus='Stopping after the current request...';render();});stopButton.id='twsl-stop';stopButton.hidden=true;bar.insertBefore(stopButton,gearButton);
+ stopButton=button('Stop',cancelExternal);stopButton.id='twsl-stop';stopButton.hidden=true;bar.insertBefore(stopButton,gearButton);
  actions.append(externalButton,recheck);coverageBox=el('div',undefined,'twsl-coverage');resultBox=el('div');providerBox=el('p',undefined,'twsl-web');providerBox.setAttribute('role','status');
  inlineStatusBox=el('p');inlineStatusBox.setAttribute('role','status');home.append(statusBox,inlineStatusBox,actions,coverageBox,providerBox);
- const rankedGroup=group(home,'Best captured returns');rankedGroup.id='twsl-ranked-summary';rankedGroup.append(resultBox);
+ rankedGroup=group(home,'Best captured returns');rankedGroup.addEventListener('toggle',()=>{if(rankedGroup.open)render();});rankedGroup.id='twsl-ranked-summary';rankedGroup.append(resultBox);
  const about=group(home,'Colors, coverage and method');coverageDetails=el('p');
  about.append(coverageDetails,el('p','Yellow: at least 5% net. Green: 2% to below 5%. Orange: above 0% to below 2%. Percentages use the LOWER team-win net divided by the total stake. These tiers are display thresholds, not win probabilities.'),el('p','Cyan Cover: opponent break-even cover with favorite upside, not profit on every result. Gray: unknown, stale, filtered or break-even. Red: a loss. Purple: uncovered draw risk. Open an unseen match to capture its prices. External quotes cannot fill missing Torn odds.'),el('p','Next 24 hours. Best returns ranks the worst calculated outcome, then favorite upside for ties. It is not a prediction of win probability. Positive two-way plans can be rare. A tie/push refunds both stakes, giving zero net. Verify accepted odds on both bets; existing wagers are not included.'));
 
@@ -848,17 +1243,26 @@ function mount(){
  planStatusBox=el('p');planStatusBox.setAttribute('role','status');const savePlanButton=button('Save inline settings',()=>void savePlanSettings());savePlanButton.id='twsl-save-plan';planSettings.append(savePlanButton,planStatusBox);
 
  externalSettings=group(settings,'The Odds API (optional)');
- const keyField=field(externalSettings,'key','The Odds API key (optional)','password',key);keyField.spellcheck=false;keyField.setAttribute('autocapitalize','none');
+ externalSettings.addEventListener('toggle',()=>{if(externalSettings.open)renderProvider();});
+ const keyField=field(externalSettings,'key','The Odds API key (optional)','password','');keyField.spellcheck=false;keyField.setAttribute('autocapitalize','none');
  const apiLink=el('a','Get a key at the-odds-api.com');apiLink.href='https://the-odds-api.com/';apiLink.target='_blank';apiLink.rel='noopener noreferrer';keyField.parentElement.after(apiLink);
  const usage=group(externalSettings,'Free plan and monthly credits');usage.id='twsl-api-usage';
  usage.append(el('p','The Odds API free Starter plan includes 500 usage credits per month. Credits reset on the 1st of each month.'),el('p','Exact reset hour: 00:00 TCT (UTC) is unconfirmed in the provider’s public FAQ. The server-reported remaining credits are authoritative; this script never assumes a midnight refill.'),el('p','Save & test key uses no odds credits. Each uncached competition request uses up to one credit for one market and one region. Requests are manual, limited per batch, and cached for 5 minutes.'));
  const faq=el('a','Provider usage FAQ');faq.href='https://the-odds-api.com/manage/faqs.html';faq.target='_blank';faq.rel='noopener noreferrer';usage.append(faq);
- keyField.addEventListener('input',()=>{keyStatus=keyField.value.trim()===key?(key?'Saved key loaded.':'No key saved.'):'Key edited. Tap Save & test key.';render();});
- rememberBox=field(externalSettings,'remember','Remember key on this device','checkbox','');rememberBox.checked=!!key;rememberBox.parentElement.className='twsl-check';
+ const providerTerms=el('a','The Odds API terms');providerTerms.href='https://the-odds-api.com/terms-and-conditions.html';providerTerms.target='_blank';providerTerms.rel='noopener noreferrer';
+ externalSettings.append(el('p','No Torn key needed. Manual checks send your external key and competition, time and region filters to The Odds API. No betting history is sent. The catalog stays in memory for up to 24 hours and odds for 5 minutes.','twsl-muted'),providerTerms);
+ keyField.addEventListener('input',()=>{keyStatus=keyField.value.trim()?'Key edited. Tap Save & test key.':key?'Current key active.':'No key entered.';text(keyStatusBox,keyStatus);});
+ rememberBox=field(externalSettings,'remember','Remember key in userscript manager','checkbox','');rememberBox.parentElement.className='twsl-check';
+ rememberBox.parentElement.hidden=!canRemember;
+ externalSettings.append(el('p',canRemember?'Remember keeps a verified key on this device until replaced or forgotten.':'Session only. Re-enter the external key after a reload. Forget key also clears any previous TornPDA browser copy.','twsl-muted'));
  select(externalSettings,'providerRegion','Bookmaker region',[['eu','Europe'],['uk','United Kingdom'],['us','US'],['au','Australia']],cfg.providerRegion);
  const requestLimit=field(externalSettings,'externalLimit','Maximum competitions per manual check','number',cfg.externalLimit);requestLimit.min='1';requestLimit.max='20';requestLimit.step='1';
  const keyActions=el('div',undefined,'twsl-actions');testButton=button('Save & test key',()=>void loadSports());testButton.id='twsl-test-key';
- const forgetButton=button('Forget key',async()=>{if(busy)return;key='';fields.key.value='';rememberBox.checked=false;cache.clear();external.clear();catalog=[];quota={};externalLoaded=false;scanComplete=false;keyStatus=await put('key','',true)?'Key removed.':'Key removed from session; storage could not be cleared.';providerStatus='External: not checked.';render();});
+ forgetButton=button('Forget key',async()=>{
+  if(busy)return;
+  key='';syncKeyField();rememberBox.checked=false;clearExternal();keyStatus='Removing key...';providerStatus='External: not checked.';setBusy(true);
+  try{keyStatus=await storeKey('')?'Key removed.':'Key cleared from memory. Previous storage could not be cleared.';}finally{setBusy(false);}
+ });
  keyActions.append(testButton,forgetButton);keyStatusBox=el('p',undefined,'twsl-web');keyStatusBox.setAttribute('role','status');providerSettingsBox=el('p',undefined,'twsl-web');externalSettings.append(keyActions,keyStatusBox,providerSettingsBox);
  const filters=group(settings,'Advanced filters');const useOdds=field(filters,'oddsFilters','Apply favorite/opponent odds limits','checkbox','');useOdds.checked=cfg.oddsFilters;useOdds.parentElement.className='twsl-check';
  const numbers=el('div',undefined,'twsl-numbers');filters.append(numbers);
@@ -875,30 +1279,54 @@ function mount(){
  track.addEventListener('change',async()=>{cfg.trackPaper=track.checked;await savePrefs();render();});
  journalGroup.append(el('p','Paper plans are hypothetical. Enter results after settlement; actual totals are recorded separately. Nothing reads or places your bets. First snapshot per event/market only. Up to 200 records; oldest settled records are replaced when full. Export for longer history.','twsl-muted'));
  journalStatusBox=el('p');journalStatusBox.setAttribute('role','status');journalBox=el('div');
- journalGroup.append(button('Export journal',exportJournal),button('Clear journal',async()=>{if(!window.confirm('Clear all local paper plans and manually reported totals? Export first to keep them.'))return;journal=[];cfg.trackPaper=false;fields.trackPaper.checked=false;const ok=await saveJournal();await savePrefs();journalSignature='';renderJournal();text(journalStatusBox,ok?'Journal cleared; auto-recording paused.':'Could not clear saved history.');}),journalStatusBox,journalBox);
+ journalGroup.append(button('Export journal',exportJournal),button('Clear journal',async()=>{if(!window.confirm('Clear all local paper plans and manually reported totals? Export first to keep them.'))return;journal=[];cfg.trackPaper=false;fields.trackPaper.checked=false;const [ok]=await Promise.all([saveJournal(),savePrefs()]);journalSignature='';renderJournal();text(journalStatusBox,ok?'Journal cleared; auto-recording paused.':'Could not clear saved history.');}),journalStatusBox,journalBox);
  journalGroup.addEventListener('toggle',()=>{if(journalGroup.open)renderJournal();});
  const diagnostics=group(settings,'Diagnostics and support'),debugActions=el('div',undefined,'twsl-actions twsl-debug-actions');debugActions.append(button('🪲',()=>MyDebug.toggleView()),button('📋 Copy Logs to Clipboard',function(){void MyDebug.copy(this);}));diagnostics.append(debugActions,button('Reset ticket position',()=>{uiTouched=true;cfg.collapsed=true;syncView();placeTicket(true);void savePrefs();}));
  const host=el('div');host.id='tw-shortlist-support-host';diagnostics.append(host);
- const privacy=group(settings,'Storage and privacy');privacy.append(el('p','No Torn key is needed. The external key goes only to The Odds API. Remember uses manager-provided storage, if available. On TornPDA this may be browser storage, not a secret vault. Preferences and the local performance journal can use localStorage. No bets are placed or betting history sent. Uncheck Remember and Save & test to remove a stored key while using it this session.'));
+ const privacy=group(settings,'Storage and privacy');storageBox=el('p','Checking storage');storageBox.id='twsl-storage';
+ privacy.append(storageBox,el('p','Preferences and up to 200 journal entries stay on this device. TornPDA uses native storage where available. Other installations use manager storage or a browser fallback. Existing data is copied on first native use. Clearing the journal removes its active copy. No bets are placed or betting history sent.'));
  body.append(home,settings);root.append(token,bar,body);document.body.append(root);
- try{support=new SupportModule({containerId:'tw-shortlist-support',styleId:'tw-shortlist-support-css',getParent:()=>host});}catch(error){reportRuntime('support module',error);}syncView();
+ diagnostics.addEventListener('toggle',()=>{
+  if(!diagnostics.open)return;
+  try{
+   if(!support)support=new SupportModule({containerId:'tw-shortlist-support',styleId:'tw-shortlist-support-css',getParent:()=>host});
+   else if(!support.isContainerConnected())support.injectUI();
+  }catch(error){reportRuntime('support module',error);}
+ });
+ syncView();
 }
 function relevantMutation(m){
  const n=m.target.nodeType===1?m.target:m.target.parentElement;
  if(n?.closest('#tw-shortlist,[id^="tw-debug-"],[id^="twsl-"],[data-twsl-owned]'))return false;
- if(m.type==='childList'&&[...m.addedNodes,...m.removedNodes].length&&[...m.addedNodes].every(x=>x.nodeType===1&&x.hasAttribute('data-twsl-owned'))&&[...m.removedNodes].every(x=>selfRemoved.has(x)))return false;
+ if(m.type==='childList'){
+  if(!m.addedNodes.length&&!m.removedNodes.length)return false;
+  let own=true;
+  for(const node of m.addedNodes)if(node.nodeType!==1||!node.hasAttribute('data-twsl-owned')){own=false;break;}
+  if(own)for(const node of m.removedNodes)if(!selfRemoved.has(node)){own=false;break;}
+  if(own)return false;
+ }
  if(m.type==='attributes'&&m.attributeName==='class'){
   const withoutOwn=s=>String(s||'').split(/\s+/).filter(x=>x&&x!=='twsl-inline-target').sort().join(' ');
   if(withoutOwn(m.oldValue)===withoutOwn(n.className)&&ownClassState.get(n)===n.className)return false;
  }
  const native='.matchName,[class*="matchName___"],ul.pop-game,ul.bets-wrap,ul.pop-list,li.c-pointer,li.disabled';
  // Countdown-only text and unrelated widgets do not need another price parse.
- if(n?.matches('.countdown')||n?.closest('.countdown'))return false;
- if(!n?.closest(native)&&![...m.addedNodes,...m.removedNodes].some(x=>x.nodeType===1&&(x.matches(native)||x.querySelector(native))))return false;
+ if(n?.closest('.countdown'))return false;
+ // Multiple tick changes to the same connected subtree share one frame.
+ if(m.type==='characterData'&&dirtyCards.size&&dirtyCards.has(n?.closest(CARD_SELECTOR)))return false;
+ if(!n?.closest(native)){
+  if(m.type!=='childList')return false;
+  let found=false;
+  for(const nodes of [m.addedNodes,m.removedNodes]){
+   for(const x of nodes)if(x.nodeType===1&&(x.matches(native)||(x.firstElementChild&&x.querySelector(native)))){found=true;break;}
+   if(found)break;
+  }
+  if(!found)return false;
+ }
  const card=n?.closest(CARD_SELECTOR);
  if(card&&cardStates.has(card)){
   dirtyCards.add(card);const heading=cardStates.get(card).heading;
-  if(!heading.isConnected||!heading.matches(HEADING_SELECTOR))discoverCards=true;
+  if(!heading.isConnected||!heading.matches(HEADING_SELECTOR)||!card.contains(heading))discoverCards=true;
  }else discoverCards=true;
  return true;
 }
@@ -911,7 +1339,7 @@ function boundedRead(value){
   Promise.resolve(value).then(v=>{clearTimeout(timer);resolve(v);},e=>{clearTimeout(timer);reject(e);});});
 }
 function syncView(){
- if(!root)return;root.dataset.twslView=cfg.collapsed?'collapsed':'expanded';
+ if(!root)return;const view=cfg.collapsed?'collapsed':'expanded';if(root.dataset.twslView!==view)root.dataset.twslView=view;
  root.style.setProperty('display','block','important');root.style.setProperty('visibility','visible','important');
  clamp();
 }
@@ -934,7 +1362,7 @@ function syncFields(){
   if(!Object.prototype.hasOwnProperty.call(cfg,name)||name==='sports'||name==='events')continue;
   if(node.type==='checkbox')node.checked=!!cfg[name];else node.value=String(cfg[name]??'');
  }
- fields.key.value=key;rememberBox.checked=!!key;syncCountry();
+ syncCountry();
 }
 function loadingControls(loading){
  for(const node of root.querySelectorAll('input,select,button')){
@@ -942,12 +1370,13 @@ function loadingControls(loading){
   if(loading&&!node.disabled){node.dataset.twslLoading='';node.disabled=true;}
   else if(!loading&&node.hasAttribute('data-twsl-loading')){node.disabled=false;node.removeAttribute('data-twsl-loading');}
  }
- if(!loading)syncCountry();
+ if(!loading){syncCountry();rememberBox.disabled=!canRemember;}
 }
-function safeScan(force=false){try{scanDOM(force);return true;}catch(error){events.clear();domMarkets=[];discoverCards=true;reportRuntime('market capture',error);return false;}}
+function safeScan(force=false){try{scanDOM(force);return true;}catch(error){events.clear();rosterChanged=true;domMarkets=[];discoverCards=true;reportRuntime('market capture',error);return false;}}
 function render(){
- syncView();if(!ready)return;
- try{renderContent();}catch(error){reportRuntime('calculation display',error);}
+ if(!ready){syncView();return;}
+ if(!isActivePage())return;
+ try{renderContent();syncView();}catch(error){reportRuntime('calculation display',error);}
 }
 function viewportBounds(){
  const v=window.visualViewport,w=v?.width||innerWidth||360,h=v?.height||innerHeight||640;
@@ -972,27 +1401,78 @@ function placeTicket(reset=false){
  const candidates=[[maxX,v.top+150],[v.left+8,v.top+150],[maxX,v.top+v.height*.6],[v.left+8,v.top+v.height*.6],[maxX,v.top+v.height-160],[v.left+8,v.top+v.height-160]];
  for(const [x,y]of candidates){const px=Math.max(v.left+4,Math.min(x,maxX)),py=Math.max(v.top+4,Math.min(y,maxY));if(!ticketObstructed(px,py)){Object.assign(cfg,{x:px,y:py});clamp();log('Ticket repositioned',{reason:'overlapping floating control'});break;}}
 }
+// Observe page structure cheaply. Restrict noisy attributes and text to the
+// native Bookie lists (or the card itself on alternate layouts).
+function pageAway(){
+ return document.hidden||(!onPDA&&typeof document.hasFocus==='function'&&!document.hasFocus());
+}
+let marketObserver,watchedLists=new Set(),inactive=pageAway(),routeEpoch=0;
+let bookieSearch=location.search,onBookie=true;
+function isActivePage(){
+ if(document.hidden||inactive||location.pathname!=='/page.php')return false;
+ if(location.search!==bookieSearch){
+  bookieSearch=location.search;onBookie=new URLSearchParams(bookieSearch).get('sid')==='bookie';
+ }
+ return onBookie;
+}
+function observeMarketLists(cards){
+ if(!marketObserver)return;
+ const next=new Set(document.querySelectorAll('ul.pop-list'));
+ for(const card of cards.keys())if(!card.closest('ul.pop-list'))next.add(card);
+ if(next.size===watchedLists.size&&[...next].every(n=>watchedLists.has(n)))return;
+ marketObserver.disconnect();watchedLists=next;
+ const options={subtree:true,characterData:true,attributes:true,attributeOldValue:true,attributeFilter:['disabled','aria-disabled','class','title','data-start-timestamp','data-start-time','data-start','datetime','href','value','placeholder']};
+ for(const n of next)marketObserver.observe(n,options);
+}
 function observePage(){
  if(mainObserver)return;
- mainObserver=new MutationObserver(ms=>{
-  let changed=!root?.isConnected||!uiStyle?.isConnected;
-  for(const m of ms){try{if(relevantMutation(m))changed=true;}catch(error){reportRuntime('page observer',error);}}
+ const onChanges=ms=>{
+  if(!isActivePage())return;
+  let changed=!root?.isConnected||!uiStyle?.isConnected||!!(planHeader&&!planOverlay?.isConnected);
+  for(const m of ms){
+   try{if(relevantMutation(m))changed=true;}catch(error){reportRuntime('page observer',error);}
+  }
   if(changed)schedule();
- });
- mainObserver.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeOldValue:true,attributeFilter:['disabled','aria-disabled','class','title','data-start-timestamp','data-start-time','data-start','datetime','href']});
- window.addEventListener('hashchange',()=>{for(const card of cardStates.keys())dirtyCards.add(card);schedule(true);});
- window.addEventListener('resize',()=>{clamp();placeTicket();});window.visualViewport?.addEventListener('resize',clamp);
- window.addEventListener('pageshow',()=>{placeTicket();schedule(true);});
- document.addEventListener('visibilitychange',()=>{if(!document.hidden){placeTicket();schedule(true);}});
+ };
+ marketObserver=new MutationObserver(onChanges);mainObserver=new MutationObserver(onChanges);
+ mainObserver.observe(document.documentElement,{childList:true,subtree:true});
+ const pause=()=>{
+  if(inactive)return;
+  inactive=true;routeEpoch++;cancelExternal();
+  clearTimeout(expiryTimer);expiryAt=0;
+  if(frame){cancelAnimationFrame(frame);frame=0;}
+ };
+ const resume=()=>{
+  if(pageAway()){pause();return;}
+  const wasInactive=inactive;inactive=false;
+  if(!isActivePage())return;
+  if(wasInactive)for(const card of cardStates.keys())dirtyCards.add(card);
+  if(!root?.isConnected||!uiStyle?.isConnected)mount();
+  placeTicket();schedule(true);
+ };
+ const navigate=()=>{
+  routeEpoch++;cancelExternal();
+  if(!isActivePage())return;
+  for(const [card,state]of cardStates)if(card.classList.contains('active')||state.expanded||!state.r)dirtyCards.add(card);
+  schedule(true);
+ };
+ window.addEventListener('hashchange',navigate);
+ window.addEventListener('popstate',navigate);
+ window.addEventListener('resize',()=>{if(isActivePage())placeTicket();});
+ window.visualViewport?.addEventListener('resize',clamp);
+ window.addEventListener('pageshow',resume);
+ window.addEventListener('pagehide',pause);
+ window.addEventListener('blur',pause);
+ window.addEventListener('focus',()=>{if(inactive)resume();});
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();else resume();});
 }
 async function boot(){
  log('Startup begun',{version:VERSION,bodyPresent:!!document.body,readyState:document.readyState});
  try{
   mount();syncView();placeTicket();loadingControls(true);text(runtimeStatus,'Loading saved settings...');runtimeStatus.hidden=false;observePage();
   log('Interface mounted',{version:VERSION});
-  const [raw,history,savedKey]=await Promise.all([get('settings',{}),get('journal',[]),get('key','',true)]);
-  const earlyUI={x:cfg.x,y:cfg.y,collapsed:cfg.collapsed};let stored=raw;
-  if(typeof stored==='string'){try{stored=JSON.parse(stored);}catch(_){stored={};}}
+  const [{settings:raw,journal:history},savedKey]=await Promise.all([loadPreferences(),loadSavedKey()]);
+  const earlyUI={x:cfg.x,y:cfg.y,collapsed:cfg.collapsed},stored=raw;
   cfg={...defaults};
   if(stored&&typeof stored==='object'&&!Array.isArray(stored))for(const k of Object.keys(defaults))if(Object.prototype.hasOwnProperty.call(stored,k))cfg[k]=stored[k];
   if(!Array.isArray(cfg.sports))cfg.sports=[];if(!Array.isArray(cfg.events))cfg.events=[];
@@ -1007,15 +1487,16 @@ async function boot(){
   cfg.marketScope=cfg.marketScope==='all'?'all':'twoWay';cfg.trackPaper=cfg.trackPaper===true;delete cfg.includeDraw;
   if(!Number.isInteger(cfg.externalLimit)||cfg.externalLimit<1||cfg.externalLimit>20)cfg.externalLimit=5;
   if(uiTouched)Object.assign(cfg,earlyUI);
-  let loadedHistory=history;if(typeof history==='string'){try{loadedHistory=JSON.parse(history);}catch(_){loadedHistory=[];}}
-  try{journal=loadJournal(loadedHistory);}catch(error){readState.set('journal','failed');cfg.trackPaper=false;reportRuntime('saved journal',error);}
+  try{journal=loadJournal(history);}catch(error){readState.set('journal','failed');reportRuntime('saved journal',error);}
   if(readState.get('journal')==='failed')cfg.trackPaper=false;
-  key=typeof savedKey==='string'?savedKey.trim():'';keyStatus=key?'Saved key loaded; tap Save & test key to verify it.':'No key saved.';
+  key=savedKey;keyStatus=key?'Saved key loaded. Tap Save & test key to verify it.':canRemember?'No key saved.':'The external key stays in memory until you reload.';
   if(readState.get('key')==='failed')keyStatus='Could not read saved key. External odds remain optional; reload to retry.';
-  ready=true;mount();syncFields();loadingControls(false);syncView();placeTicket();
+  ready=true;mount();syncFields();rememberBox.checked=canRemember&&!!key;syncKeyField();loadingControls(false);syncView();placeTicket();
   const failed=[...readState].filter(([,state])=>state==='failed').map(([name])=>name);
   runtimeStatus.hidden=!failed.length;text(runtimeStatus,failed.length?'Could not load '+failed.join(', ')+'. Defaults apply for this session. Unread preferences and journal will not be overwritten; reload to retry.':'');
-  safeScan(true);render();log('Ready',{version:VERSION,mode:'partial-coverage',keyPresent:!!key,storageFailures:failed});
+  text(storageBox,'Settings and journal · '+(failed.some(k=>k!=='key')?'Read problem, see warning':backends.get('settings')));
+  for(const k of migrateKeys)if(k!=='journal'||history.length===journal.length)void enqueueSave(k);
+  if(isActivePage()){safeScan(true);render();}log('Ready',{version:VERSION,mode:'partial-coverage',keyPresent:!!key,storage:backends.get("settings")||"session",storageFailures:failed});
  }catch(error){reportRuntime('startup',error);if(root){syncView();loadingControls(true);}rescue();}
 }
 function startWhenBodyExists(){
@@ -1077,8 +1558,12 @@ else {bodyObserver=new MutationObserver(startWhenBodyExists);bodyObserver.observ
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+// Embedded in the Bookie settings. The host manages attachment and styling.
 
-// Donation UI v1.4 host adaptation: settings parent, host-managed persistence.
+    /* ============================================================
+     * CONFIGURATION
+     * ============================================================ */
+
     const DEFAULT_CONFIG = Object.freeze({
         bmcId: "bittick1c",
         tornUserId: "2954173",
@@ -1138,7 +1623,7 @@ else {bodyObserver=new MutationObserver(startWhenBodyExists);bodyObserver.observ
 
             this.injectStyles();
             this.injectUI();
-            // Host observer maintains the settings panel.
+            // The host reattaches this settings panel.
         }
 
         /* ========================================================
@@ -1782,23 +2267,6 @@ else {bodyObserver=new MutationObserver(startWhenBodyExists);bodyObserver.observ
                 }
             `;
 
-            /*
-             * Preferred Tampermonkey path.
-             *
-             * Some restricted WebViews can expose GM_addStyle but
-             * still throw when it is called. Fall back safely.
-             */
-            if (false) {
-                try {
-                    GM_addStyle(styles);
-                    return;
-                } catch (_) {
-                    /*
-                     * Fall through to normal DOM style injection.
-                     */
-                }
-            }
-
             this.injectStyleElement(styles);
         }
 
@@ -2240,7 +2708,7 @@ else {bodyObserver=new MutationObserver(startWhenBodyExists);bodyObserver.observ
                 );
 
                 /*
-                 * Append directly to body so React does not own
+                 * Append directly to settings so React does not own
                  * the donation UI's DOM subtree.
                  */
                 body.appendChild(
@@ -2360,7 +2828,6 @@ else {bodyObserver=new MutationObserver(startWhenBodyExists);bodyObserver.observ
             }
         }
     }
-
 
 /**
  * File: userscript-debugger-module.js
